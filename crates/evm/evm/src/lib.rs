@@ -531,9 +531,9 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
 
     /// Derives worker context after canonical pre-execution has completed. Workers do not run
     /// pre-execution hooks; chains may copy validated, immutable block metadata into this context.
-    fn bal_worker_context<'a, 'db, DB: Database>(
+    fn bal_worker_context<'a, DB: Database>(
         &self,
-        _executor: &BlockExecutorFor<'a, Self::BlockExecutorFactory, &'db mut State<DB>>,
+        _executor: &BlockExecutorFor<'a, Self::BlockExecutorFactory, &mut State<DB>>,
         ctx: ExecutionCtxFor<'a, Self>,
     ) -> ExecutionCtxFor<'a, Self> {
         ctx

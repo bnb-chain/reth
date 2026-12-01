@@ -30,6 +30,10 @@ ignore = [
     # https://rustsec.org/advisories/RUSTSEC-2026-0543 chrono is unmaintained, with no patched release.
     # Direct and transitive users (including metrics-exporter-prometheus) still require chrono.
     "RUSTSEC-2026-0543",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0620 curve25519-dalek 4.x is required by ed25519-dalek 2.x.
+    # Only its nightly AVX-512 backend is affected; release/Docker builds and runtime tests use stable.
+    # Custom nightly builds must use --cfg curve25519_dalek_backend="serial" until the stack supports 5.1+.
+    "RUSTSEC-2026-0620",
 ]
 
 # This section is considered when running `cargo deny check bans`.
