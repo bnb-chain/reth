@@ -81,6 +81,12 @@ where
 {
     let worker_pool = runtime.bal_streaming_pool();
     let worker_count = worker_pool.current_num_threads().max(1).min(transaction_count);
+    tracing::debug!(
+        target: "engine::tree::payload_processor::bal",
+        worker_count,
+        transaction_count,
+        "Executing transactions with BAL workers"
+    );
 
     worker_pool.in_place_scope(|scope| {
         execute_block_inner(
@@ -144,6 +150,11 @@ where
         let (result_tx, result_rx) = crossbeam_channel::unbounded();
         let (abort_guard, abort_rx) = AbortGuard::new();
 
+        let evm = evm_config.evm_with_env(&mut canonical_state, evm_env.clone());
+        let mut canonical_executor = evm_config.create_executor_with_state(evm, ctx.clone());
+        canonical_executor.apply_pre_execution_changes()?;
+        let worker_ctx = evm_config.bal_worker_context(&canonical_executor, ctx.clone());
+
         for _ in 0..worker_count {
             worker::spawn_worker(
                 scope,
@@ -154,17 +165,13 @@ where
                 make_db,
                 Arc::clone(&input_bal_revm),
                 evm_env.clone(),
-                ctx.clone(),
+                worker_ctx.clone(),
             );
         }
         drop(result_tx);
 
         let mut gas_tracker =
             BlockGasTracker::new(block_gas_limit, enable_amsterdam_eip8037, tx_gas_limit_cap);
-        let evm = evm_config.evm_with_env(&mut canonical_state, evm_env);
-        let mut canonical_executor = evm_config.create_executor_with_state(evm, ctx.clone());
-
-        canonical_executor.apply_pre_execution_changes()?;
         let mut senders = Vec::with_capacity(transaction_count);
         let mut last_sent_len = 0usize;
         for output in ordered_worker_outputs(&result_rx, transaction_count) {
@@ -177,7 +184,13 @@ where
                 })) => {
                     // Block-gas admission is adjudicated in transaction order and takes
                     // precedence over the failure at this slot.
-                    gas_tracker.validate_tx_limit(tx_gas_limit)?;
+                    if !evm_config.validate_bal_result(
+                        &mut canonical_executor,
+                        tx_gas_limit,
+                        None,
+                    )? {
+                        gas_tracker.validate_tx_limit(tx_gas_limit)?;
+                    }
 
                     // The transaction is admitted, so its execution failure is the block's
                     // verdict: a BAL miss proves the received BAL diverges from this execution.
@@ -192,8 +205,14 @@ where
                 Err(err) => return Err(err.into()),
             };
 
-            gas_tracker.validate_tx_limit(output.tx_gas_limit)?;
-            gas_tracker.record_result(output.result.result());
+            if !evm_config.validate_bal_result(
+                &mut canonical_executor,
+                output.tx_gas_limit,
+                Some(&output.result),
+            )? {
+                gas_tracker.validate_tx_limit(output.tx_gas_limit)?;
+                gas_tracker.record_result(output.result.result());
+            }
             canonical_executor.evm_mut().db_mut().bump_bal_index();
 
             let _ = canonical_executor.commit_transaction(output.result);
@@ -212,6 +231,10 @@ where
 
         canonical_executor.evm_mut().db_mut().bump_bal_index();
         let block_result = canonical_executor.apply_post_execution_changes()?;
+        // Some chains execute trailing system transactions during finalization.
+        for (index, receipt) in block_result.receipts.iter().enumerate().skip(last_sent_len) {
+            let _ = receipt_tx.send(IndexedReceipt::new(index, receipt.clone()));
+        }
         (block_result, senders)
     };
 
