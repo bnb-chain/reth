@@ -529,6 +529,29 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
         false
     }
 
+    /// Derives worker context after canonical pre-execution has completed. Workers do not run
+    /// pre-execution hooks; chains may copy validated, immutable block metadata into this context.
+    fn bal_worker_context<'a, 'db, DB: Database>(
+        &self,
+        _executor: &BlockExecutorFor<'a, Self::BlockExecutorFactory, &'db mut State<DB>>,
+        ctx: ExecutionCtxFor<'a, Self>,
+    ) -> ExecutionCtxFor<'a, Self> {
+        ctx
+    }
+
+    /// Validates a BAL worker result in block order, before committing it. `None` means the
+    /// worker failed, so admission must be checked before reporting its execution error.
+    /// Return `true` when chain-specific admission replaces the engine's Ethereum gas checks;
+    /// the default `false` preserves those checks. This hook must not commit transaction state.
+    fn validate_bal_result<'a, 'db, DB: Database>(
+        &self,
+        _executor: &mut BlockExecutorFor<'a, Self::BlockExecutorFactory, &'db mut State<DB>>,
+        _gas_limit: u64,
+        _result: Option<&TxExecutionResultFor<Self>>,
+    ) -> Result<bool, BlockExecutionError> {
+        Ok(false)
+    }
+
     /// Wraps a speculative prewarm execution result of `tx` into the result consumed by
     /// [`BlockExecutor::commit_transaction`](alloy_evm::block::BlockExecutor::commit_transaction).
     ///
