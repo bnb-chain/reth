@@ -1,5 +1,6 @@
 //! Predicates to constrain peer lookups.
 
+use crate::discv5;
 use std::collections::HashSet;
 
 use derive_more::Constructor;
@@ -90,9 +91,11 @@ impl MustNotIncludeKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NetworkStackId;
+    use crate::{
+        discv5::enr::{CombinedKey, Enr},
+        NetworkStackId,
+    };
     use alloy_rlp::Bytes;
-    use discv5::enr::{CombinedKey, Enr};
 
     #[test]
     fn must_not_include_key_filter() {

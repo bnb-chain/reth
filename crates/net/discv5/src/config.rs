@@ -1,5 +1,6 @@
 //! Wrapper around [`discv5::Config`].
 
+use crate::discv5;
 use std::{
     collections::HashSet,
     fmt::Debug,

@@ -1,6 +1,7 @@
 //! Interface between node identification on protocol version 5 and 4. Specifically, between types
 //! [`discv5::enr::NodeId`] and [`PeerId`].
 
+use crate::discv5;
 use discv5::enr::{CombinedPublicKey, EnrPublicKey, NodeId};
 use enr::Enr;
 use reth_network_peers::{id2pk, pk2id, PeerId};
@@ -21,14 +22,15 @@ pub fn enr_to_discv4_id(enr: &discv5::Enr) -> Option<PeerId> {
 
 /// Converts a [`PeerId`] to a [`discv5::enr::NodeId`].
 pub fn discv4_id_to_discv5_id(peer_id: PeerId) -> Result<NodeId, secp256k1::Error> {
-    Ok(id2pk(peer_id)?.into())
+    id2pk(peer_id)?;
+    Ok(NodeId::new(&alloy_primitives::keccak256(peer_id.as_slice()).0))
 }
 
 /// Converts a [`PeerId`] to a [`discv5::libp2p_identity::PeerId`].
 pub fn discv4_id_to_multiaddr_id(
     peer_id: PeerId,
 ) -> Result<discv5::libp2p_identity::PeerId, secp256k1::Error> {
-    let pk = id2pk(peer_id)?.encode();
+    let pk = id2pk(peer_id)?.serialize();
     let pk: discv5::libp2p_identity::PublicKey =
         discv5::libp2p_identity::secp256k1::PublicKey::try_from_bytes(&pk).unwrap().into();
 
@@ -56,8 +58,8 @@ impl From<EnrCombinedKeyWrapper> for Enr<SecretKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discv5::enr::{CombinedKey, EnrKey};
     use alloy_rlp::Encodable;
-    use discv5::enr::{CombinedKey, EnrKey};
     use reth_chainspec::{EthereumHardfork, MAINNET};
     use reth_network_peers::NodeRecord;
 
@@ -87,7 +89,7 @@ mod tests {
         let fork_id = MAINNET.hardfork_fork_id(EthereumHardfork::Frontier);
         fork_id.unwrap().encode(&mut buf);
 
-        let enr = Enr::builder()
+        let enr = enr_v5::Enr::builder()
             .ip6(IP.parse().unwrap())
             .udp6(UDP_PORT)
             .tcp6(TCP_PORT)
