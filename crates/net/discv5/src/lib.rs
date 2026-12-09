@@ -35,7 +35,14 @@ pub mod filter;
 pub mod metrics;
 pub mod network_stack_id;
 
-pub use discv5::{self, IpMode};
+pub use discv5::IpMode;
+/// Discovery service and associated wire types.
+pub mod discv5 {
+    pub use ::discv5::*;
+    pub use enr_v5 as enr;
+    pub use libp2p_identity;
+    pub use multiaddr;
+}
 
 pub use config::{
     BootNode, Config, ConfigBuilder, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_ADDR,
@@ -160,7 +167,7 @@ impl Discv5 {
     }
 
     /// Returns the local [`Enr`] of the service.
-    pub fn local_enr(&self) -> Enr<discv5::enr::CombinedKey> {
+    pub fn local_enr(&self) -> discv5::Enr {
         self.discv5.local_enr()
     }
 
@@ -473,7 +480,7 @@ pub fn build_local_enr(
     sk: &SecretKey,
     config: &Config,
 ) -> (Enr<SecretKey>, NodeRecord, Option<&'static [u8]>, IpMode) {
-    let mut builder = discv5::enr::Enr::builder();
+    let mut builder = Enr::builder();
 
     let Config {
         discv5_config,
@@ -701,7 +708,7 @@ pub async fn lookup(
     discv5: &discv5::Discv5,
     metrics: &DiscoveredPeersMetrics,
 ) {
-    metrics.set_total_sessions(discv5.metrics().active_sessions);
+    metrics.set_total_sessions(discv5::Discv5::metrics().active_sessions);
     metrics.set_total_kbucket_peers(
         discv5.with_kbuckets(|kbuckets| kbuckets.read().iter_ref().count()),
     );
@@ -734,8 +741,8 @@ pub async fn lookup(
 mod test {
     #![allow(deprecated)]
     use super::*;
-    use ::enr::{CombinedKey, EnrKey};
-    use discv5::ListenConfig;
+    use crate::discv5::ListenConfig;
+    use enr_v5::{CombinedKey, Enr, EnrKey};
     use rand_08::thread_rng;
     use reth_chainspec::MAINNET;
     use std::{
@@ -858,7 +865,7 @@ mod test {
         // test
 
         // add node_2 to discovery handle of node_1 (should add node to discv5 kbuckets)
-        let node_2_enr_reth_compatible_ty: Enr<SecretKey> =
+        let node_2_enr_reth_compatible_ty: ::enr::Enr<SecretKey> =
             EnrCombinedKeyWrapper(node_2_enr.clone()).into();
         node_1.add_node(node_2_enr_reth_compatible_ty).unwrap();
 
@@ -1006,10 +1013,7 @@ mod test {
     #[expect(unused)]
     mod sigp {
         use alloy_primitives::U256;
-        use enr::{
-            k256::sha2::digest::generic_array::{typenum::U32, GenericArray},
-            NodeId,
-        };
+        use enr_v5::NodeId;
 
         /// A `Key` is a cryptographic hash, identifying both the nodes participating in
         /// the Kademlia DHT, as well as records stored in the DHT.
@@ -1023,7 +1027,7 @@ mod test {
         #[derive(Clone, Debug)]
         pub struct Key<T> {
             preimage: T,
-            hash: GenericArray<u8, U32>,
+            hash: [u8; 32],
         }
 
         impl<T> PartialEq for Key<T> {
@@ -1042,7 +1046,7 @@ mod test {
 
         impl<T> Key<T> {
             /// Construct a new `Key` by providing the raw 32 byte hash.
-            pub const fn new_raw(preimage: T, hash: GenericArray<u8, U32>) -> Self {
+            pub const fn new_raw(preimage: T, hash: [u8; 32]) -> Self {
                 Self { preimage, hash }
             }
 
@@ -1075,7 +1079,7 @@ mod test {
 
         impl From<NodeId> for Key<NodeId> {
             fn from(node_id: NodeId) -> Self {
-                Self { preimage: node_id, hash: *GenericArray::from_slice(&node_id.raw()) }
+                Self { preimage: node_id, hash: node_id.raw() }
             }
         }
 
@@ -1123,7 +1127,7 @@ mod test {
     #[test]
     fn get_fork_id_with_different_network_stack_ids() {
         let fork_id = MAINNET.latest_fork_id();
-        let sk = SecretKey::new(&mut thread_rng());
+        let sk = CombinedKey::generate_secp256k1();
 
         // Test 1: ENR with OPEL fork ID, Discv5 configured for OPEL
         let enr_with_opel = Enr::builder()

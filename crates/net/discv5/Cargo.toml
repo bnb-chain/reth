@@ -23,6 +23,9 @@ alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 discv5 = { workspace = true, features = ["libp2p"] }
 enr.workspace = true
+enr-v5 = { package = "enr", version = "0.14" }
+libp2p-identity = { version = "0.3", features = ["secp256k1", "peerid"] }
+multiaddr = "0.19"
 secp256k1.workspace = true
 
 # async/futures
