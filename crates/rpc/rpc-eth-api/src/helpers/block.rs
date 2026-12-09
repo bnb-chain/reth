@@ -6,6 +6,7 @@ use crate::{
     RpcReceipt,
 };
 use alloy_consensus::{transaction::TxHashRef, TxReceipt};
+use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
@@ -14,28 +15,21 @@ use futures::Future;
 use reth_node_api::BlockBody;
 use reth_primitives_traits::{AlloyBlockHeader, RecoveredBlock, SealedHeader, TransactionMeta};
 use reth_rpc_convert::{transaction::ConvertReceiptInput, RpcConvert, RpcHeader};
-use reth_rpc_eth_types::EthApiError;
+use reth_rpc_eth_types::{block::SharedReceipts, EthApiError};
 use reth_storage_api::{
     BlockIdReader, BlockReader, BlockReaderIdExt, HeaderProvider, ProviderHeader, ProviderReceipt,
     ProviderTx,
 };
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
+use revm::state::bal::Bal as RevmBal;
 use std::{collections::HashSet, sync::Arc};
-use tracing::{trace, warn};
 
-/// Result type of the fetched block receipts.
-pub type BlockReceiptsResult<N, E> = Result<Option<Vec<RpcReceipt<N>>>, E>;
-/// Result type of the fetched block and its receipts.
-pub type BlockAndReceiptsResult<Eth> = Result<
-    Option<(
-        Arc<RecoveredBlock<<<Eth as RpcNodeCore>::Provider as BlockReader>::Block>>,
-        Arc<Vec<ProviderReceipt<<Eth as RpcNodeCore>::Provider>>>,
-    )>,
-    <Eth as EthApiTypes>::Error,
->;
-
+/// Max blocks to walk back when deriving the probabilistic finalized height for
+/// `eth_getFinalizedBlock`/`eth_getFinalizedHeader`.
 const MAX_VALIDATOR_LOOKBACK: usize = 1000;
 
+/// Resolves the distinct-validator threshold for a `verified_validator_num` request value, per
+/// go-bsc semantics: `-1` = ceil(N/2), `-2` = ceil(2N/3), `-3` = N, `>=1` = explicit threshold.
 fn resolved_validators_threshold(
     verified_validator_num: i64,
     active_validator_count: Option<usize>,
@@ -60,76 +54,32 @@ fn resolved_validators_threshold(
             "{value} neither within the range [1,{}] nor the range [-3,-1]",
             active_validator_count.unwrap_or(0)
         ))),
-        value
-            if active_validator_count
-                .is_some_and(|validator_count| value > validator_count as i64) =>
-        {
-            Err(EthApiError::InvalidParams(format!(
-                "{value} neither within the range [1,{}] nor the range [-3,-1]",
-                active_validator_count.unwrap_or(0)
-            )))
+        value => {
+            let validator_count = active_validator_count.ok_or_else(missing_validator_count)?;
+            match usize::try_from(value) {
+                Ok(threshold) if threshold <= validator_count => Ok(threshold),
+                _ => Err(EthApiError::InvalidParams(format!(
+                    "{value} neither within the range [1,{validator_count}] nor the range [-3,-1]"
+                ))),
+            }
         }
-        value => Ok(value as usize),
     }
 }
+
+/// Result type of the fetched block receipts.
+pub type BlockReceiptsResult<N, E> = Result<Option<Vec<RpcReceipt<N>>>, E>;
+/// Result type of the fetched block and its receipts.
+pub type BlockAndReceiptsResult<Eth> = Result<
+    Option<(
+        Arc<RecoveredBlock<<<Eth as RpcNodeCore>::Provider as BlockReader>::Block>>,
+        SharedReceipts<ProviderReceipt<<Eth as RpcNodeCore>::Provider>>,
+    )>,
+    <Eth as EthApiTypes>::Error,
+>;
 
 /// Block related functions for the [`EthApiServer`](crate::EthApiServer) trait in the
 /// `eth_` namespace.
 pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primitives>> {
-    /// Returns the total difficulty at the given header, or `None` if it cannot be determined.
-    ///
-    /// Reads the stored total difficulty for the block, falling back to
-    /// `parent_td + header.difficulty` for blocks that are not in the database yet, such as the
-    /// pending block.
-    ///
-    /// `block_id` is only used for tracing context.
-    fn total_difficulty_for(
-        &self,
-        header: &SealedHeader<ProviderHeader<Self::Provider>>,
-        block_id: BlockId,
-    ) -> Option<U256> {
-        let block_number = header.number();
-        match self.provider().header_td_by_number(block_number) {
-            Ok(Some(td)) => Some(td),
-            Ok(None) | Err(_) => {
-                // Block not in database yet (e.g., pending block)
-                // Calculate TD = parent_td + current_difficulty
-                trace!(target: "rpc::eth", ?block_id, block_number, "Block not in DB, calculating TD from parent");
-
-                let parent_number = block_number.saturating_sub(1);
-                match self.provider().header_td_by_number(parent_number) {
-                    Ok(Some(parent_td)) => {
-                        let current_difficulty = header.difficulty();
-                        let calculated_td = parent_td.saturating_add(current_difficulty);
-
-                        trace!(
-                            target: "rpc::eth",
-                            ?block_id,
-                            block_number,
-                            parent_number,
-                            ?parent_td,
-                            ?current_difficulty,
-                            ?calculated_td,
-                            "Calculated TD from parent"
-                        );
-
-                        Some(calculated_td)
-                    }
-                    _ => {
-                        warn!(
-                            target: "rpc::eth",
-                            ?block_id,
-                            block_number,
-                            parent_number,
-                            "Parent TD not found, returning None"
-                        );
-                        None
-                    }
-                }
-            }
-        }
-    }
-
     /// Returns the block header for the given block id.
     fn rpc_block_header(
         &self,
@@ -140,15 +90,27 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
     {
         async move {
             let Some(block) = self.recovered_block(block_id).await? else { return Ok(None) };
-            let header = block.clone_sealed_header();
-            // go-bsc's `rpcMarshalHeader` always attaches the total difficulty, so every header
-            // response carries it — unlike `rpcMarshalBlock`, which only does so when transactions
-            // are included. Passing `None` here left `eth_getHeaderByHash`,
-            // `eth_getHeaderByNumber` and `eth_getFinalizedHeader` without the field while
-            // `eth_getBlockByHash` returned it for the very same block.
-            let td = self.total_difficulty_for(&header, block_id);
-            let header = self.converter().convert_header(header, block.rlp_length(), td)?;
+            let sealed_header = block.clone_sealed_header();
+            let td = self.total_difficulty_for(&sealed_header);
+            let header = self.converter().convert_header(sealed_header, None, td)?;
             Ok(Some(header))
+        }
+    }
+
+    /// Returns the total difficulty at `header`'s height (go-bsc attaches it to block/header
+    /// responses). Falls back to `parent_td + difficulty` for blocks not yet in the DB (pending).
+    fn total_difficulty_for(
+        &self,
+        header: &SealedHeader<ProviderHeader<Self::Provider>>,
+    ) -> Option<U256> {
+        let block_number = header.number();
+        match self.provider().header_td_by_number(block_number) {
+            Ok(Some(td)) => Some(td),
+            _ => {
+                let parent_td =
+                    self.provider().header_td_by_number(block_number.saturating_sub(1)).ok()??;
+                Some(parent_td.saturating_add(header.difficulty()))
+            }
         }
     }
 
@@ -171,86 +133,27 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
                 full.into(),
                 |tx, tx_info| self.converter().fill(tx, tx_info),
                 |header, size| {
-                    let td = self.total_difficulty_for(&header, block_id);
-                    self.converter().convert_header(header, size, td)
+                    let td = self.total_difficulty_for(&header);
+                    self.converter().convert_header(header, Some(size), td)
                 },
             )?;
             Ok(Some(block))
         }
     }
 
-    /// Returns the finalized block header.
+    /// Derives the probabilistic finalized block number for BSC parlia fast finality.
     ///
-    /// BSC compatibility:
-    /// - `verified_validator_num` is required to determine the probabilistic finalized height.
-    ///   Accepted values are:
-    ///   - `-1`: `ceil(number_of_validators / 2)`
-    ///   - `-2`: `ceil(number_of_validators * 2 / 3)`
-    ///   - `-3`: `number_of_validators`
-    ///   - or `>=1`: explicit validator threshold.
-    fn rpc_finalized_header(
-        &self,
-        verified_validator_num: i64,
-    ) -> impl Future<Output = Result<Option<RpcHeader<Self::NetworkTypes>>, Self::Error>> + Send
-    where
-        Self: FullEthApiTypes,
-    {
-        async move {
-            let Some(finalized_block_number) =
-                self.finalized_block_number(verified_validator_num).await?
-            else {
-                return Ok(None);
-            };
-
-            self.rpc_block_header(BlockNumberOrTag::Number(finalized_block_number).into()).await
-        }
-    }
-
-    /// Returns the finalized block.
-    ///
-    /// BSC compatibility:
-    /// - `verified_validator_num` is required to determine the probabilistic finalized height.
-    ///   Accepted values are:
-    ///   - `-1`: `ceil(number_of_validators / 2)`
-    ///   - `-2`: `ceil(number_of_validators * 2 / 3)`
-    ///   - `-3`: `number_of_validators`
-    ///   - or `>=1`: explicit validator threshold.
-    ///
-    /// If `full` is true, the block object will contain all transaction objects, otherwise it will
-    /// only contain the transaction hashes.
-    fn rpc_finalized_block(
-        &self,
-        verified_validator_num: i64,
-        full: bool,
-    ) -> impl Future<Output = Result<Option<RpcBlock<Self::NetworkTypes>>, Self::Error>> + Send
-    where
-        Self: FullEthApiTypes,
-    {
-        async move {
-            let Some(finalized_block_number) =
-                self.finalized_block_number(verified_validator_num).await?
-            else {
-                return Ok(None);
-            };
-            self.rpc_block(BlockNumberOrTag::Number(finalized_block_number).into(), full).await
-        }
-    }
-
-    /// Returns the best-effort finalized block number according to `verified_validator_num`.
-    ///
-    /// BSC compatibility:
-    /// - `verified_validator_num` is required to determine the probabilistic finalized height.
-    ///   Accepted values are:
-    ///   - `-1`: `ceil(number_of_validators / 2)`
-    ///   - `-2`: `ceil(number_of_validators * 2 / 3)`
-    ///   - `-3`: `number_of_validators`
-    ///   - or `>=1`: explicit validator threshold.
+    /// Walks back from the tip counting distinct block signers until `threshold` distinct
+    /// validators are seen (a block is probabilistically final once that many validators have
+    /// built on it), and returns the max of that and the fast-finalized height.
+    /// `verified_validator_num` selects the threshold (see `resolved_validators_threshold`).
     fn finalized_block_number(
         &self,
         verified_validator_num: i64,
     ) -> impl Future<Output = Result<Option<u64>, Self::Error>> + Send
     where
         Self: FullEthApiTypes,
+        Self::Provider: BlockReaderIdExt,
     {
         async move {
             let latest_header = self
@@ -276,13 +179,17 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
             let lower_bound = fast_finalized_header.number().max(1);
             let active_validator_count = self.current_validators_len();
             let threshold =
-                resolved_validators_threshold(verified_validator_num, active_validator_count)?;
+                resolved_validators_threshold(verified_validator_num, active_validator_count)
+                    .map_err(Self::Error::from_eth_err)?;
             if threshold == 0 {
                 return Ok(Some(fast_finalized_header.number()));
             }
 
             let mut cursor = latest_header;
-            let mut seen_signers = HashSet::with_capacity(threshold.max(1));
+            // The inclusive lookback can collect at most this many distinct signers,
+            // even if the validator-count callback reports an unexpectedly large set.
+            let capacity = threshold.clamp(1, MAX_VALIDATOR_LOOKBACK + 1);
+            let mut seen_signers = HashSet::with_capacity(capacity);
             let mut probabilistic_finalized = fast_finalized_header.number();
             for i in 0..=MAX_VALIDATOR_LOOKBACK {
                 seen_signers.insert(cursor.beneficiary());
@@ -313,6 +220,45 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
         }
     }
 
+    /// Returns the finalized block header. Backs `eth_getFinalizedHeader`.
+    fn rpc_finalized_header(
+        &self,
+        verified_validator_num: i64,
+    ) -> impl Future<Output = Result<Option<RpcHeader<Self::NetworkTypes>>, Self::Error>> + Send
+    where
+        Self: FullEthApiTypes,
+        Self::Provider: BlockReaderIdExt,
+    {
+        async move {
+            let Some(finalized_block_number) =
+                self.finalized_block_number(verified_validator_num).await?
+            else {
+                return Ok(None);
+            };
+            self.rpc_block_header(BlockNumberOrTag::Number(finalized_block_number).into()).await
+        }
+    }
+
+    /// Returns the finalized block. Backs `eth_getFinalizedBlock`.
+    fn rpc_finalized_block(
+        &self,
+        verified_validator_num: i64,
+        full: bool,
+    ) -> impl Future<Output = Result<Option<RpcBlock<Self::NetworkTypes>>, Self::Error>> + Send
+    where
+        Self: FullEthApiTypes,
+        Self::Provider: BlockReaderIdExt,
+    {
+        async move {
+            let Some(finalized_block_number) =
+                self.finalized_block_number(verified_validator_num).await?
+            else {
+                return Ok(None);
+            };
+            self.rpc_block(BlockNumberOrTag::Number(finalized_block_number).into(), full).await
+        }
+    }
+
     /// Returns the number transactions in the given block.
     ///
     /// Returns `None` if the block does not exist
@@ -320,39 +266,7 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
         &self,
         block_id: BlockId,
     ) -> impl Future<Output = Result<Option<usize>, Self::Error>> + Send {
-        async move {
-            // If no pending block from provider, build the pending block locally.
-            if block_id.is_pending() {
-                if let Some(block) =
-                    self.provider().pending_block().map_err(Self::Error::from_eth_err)?
-                {
-                    return Ok(Some(block.body().transaction_count()));
-                }
-
-                // If no pending block from provider, try to get local pending block
-                if let Some(pending) = self.local_pending_block().await? {
-                    return Ok(Some(pending.block.body().transaction_count()));
-                }
-
-                return Ok(None);
-            }
-
-            let block_hash = match self
-                .provider()
-                .block_hash_for_id(block_id)
-                .map_err(Self::Error::from_eth_err)?
-            {
-                Some(block_hash) => block_hash,
-                None => return Ok(None),
-            };
-
-            Ok(self
-                .cache()
-                .get_recovered_block(block_hash)
-                .await
-                .map_err(Self::Error::from_eth_err)?
-                .map(|b| b.body().transaction_count()))
-        }
+        async move { Ok(self.recovered_block(block_id).await?.map(|b| b.body().transaction_count())) }
     }
 
     /// Helper function for `eth_getBlockReceipts`.
@@ -377,7 +291,7 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
 
                 let inputs = block
                     .transactions_recovered()
-                    .zip(Arc::unwrap_or_clone(receipts))
+                    .zip(receipts.into_vec())
                     .enumerate()
                     .map(|(idx, (tx, receipt))| {
                         let meta = TransactionMeta {
@@ -436,12 +350,13 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
 
                 // First, try to get the pending block from the provider, in case we already
                 // received the actual pending block from the CL.
-                if let Some((block, receipts)) = self
+                if let Some(pending) = self
                     .provider()
                     .pending_block_and_receipts()
                     .map_err(Self::Error::from_eth_err)?
                 {
-                    return Ok(Some((Arc::new(block), Arc::new(receipts))));
+                    let (block, output) = pending.into_parts();
+                    return Ok(Some((block, output.into())));
                 }
 
                 // If no pending block from provider, build the pending block locally.
@@ -458,7 +373,7 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
                     .await
                     .map_err(Self::Error::from_eth_err)?
             {
-                return Ok(Some((block, receipts)));
+                return Ok(Some((block, receipts.into())));
             }
 
             Ok(None)
@@ -508,7 +423,7 @@ pub trait EthBlocks: LoadBlock<RpcConvert: RpcConvert<Primitives = Self::Primiti
                     let size = block.length();
                     let header = self.converter().convert_header(
                         SealedHeader::new_unhashed(block.header),
-                        size,
+                        Some(size),
                         None,
                     )?;
                     Ok(Block {
@@ -548,7 +463,7 @@ pub trait LoadBlock: LoadPendingBlock + SpawnBlocking + RpcNodeCoreExt {
                 if let Some(pending_block) =
                     self.provider().pending_block().map_err(Self::Error::from_eth_err)?
                 {
-                    return Ok(Some(Arc::new(pending_block)));
+                    return Ok(Some(pending_block));
                 }
 
                 // If no pending block from provider, try to get local pending block
@@ -568,6 +483,45 @@ pub trait LoadBlock: LoadPendingBlock + SpawnBlocking + RpcNodeCoreExt {
             };
 
             self.cache().get_recovered_block(block_hash).await.map_err(Self::Error::from_eth_err)
+        }
+    }
+
+    /// Returns the block for the given block id, together with the block's cached block access
+    /// list, if any.
+    ///
+    /// The BAL is only returned if it is already cached, it is never fetched from the BAL store.
+    /// Pending blocks never have a BAL.
+    #[expect(clippy::type_complexity)]
+    fn recovered_block_and_maybe_bal(
+        &self,
+        block_id: BlockId,
+    ) -> impl Future<
+        Output = Result<
+            Option<(
+                Arc<RecoveredBlock<<Self::Provider as BlockReader>::Block>>,
+                Option<Arc<DecodedBal<Arc<RevmBal>>>>,
+            )>,
+            Self::Error,
+        >,
+    > + Send {
+        async move {
+            if block_id.is_pending() {
+                return Ok(self.recovered_block(block_id).await?.map(|block| (block, None)));
+            }
+
+            let block_hash = match self
+                .provider()
+                .block_hash_for_id(block_id)
+                .map_err(Self::Error::from_eth_err)?
+            {
+                Some(block_hash) => block_hash,
+                None => return Ok(None),
+            };
+
+            self.cache()
+                .get_recovered_block_and_maybe_bal(block_hash)
+                .await
+                .map_err(Self::Error::from_eth_err)
         }
     }
 }
@@ -620,6 +574,41 @@ mod tests {
         assert_eq!(resolved_validators_threshold(4, Some(validator_count)).unwrap(), 4);
         assert!(resolved_validators_threshold(10, Some(validator_count)).is_err());
         assert!(resolved_validators_threshold(-4, Some(validator_count)).is_err());
+    }
+
+    #[test]
+    fn finalized_threshold_requires_validator_count() {
+        for value in [-3, -2, -1, 1, 5, 64, 1_i64 << 32, i64::MAX] {
+            let err = resolved_validators_threshold(value, None).unwrap_err();
+            assert!(matches!(err, EthApiError::InvalidParams(_)));
+            assert_eq!(err.to_string(), format!(
+                "Unable to derive validator-count from request value {value} without chain validator set"
+            ));
+        }
+    }
+
+    #[test]
+    fn finalized_threshold_checks_explicit_bounds() {
+        for count in [0, 4, 21] {
+            for value in [i64::MIN, -4, 0, count as i64 + 1, 1_i64 << 32, i64::MAX] {
+                assert!(
+                    matches!(
+                        resolved_validators_threshold(value, Some(count)),
+                        Err(EthApiError::InvalidParams(_))
+                    ),
+                    "value={value}, count={count}"
+                );
+            }
+            for value in 1..=count {
+                assert_eq!(
+                    resolved_validators_threshold(value as i64, Some(count)).unwrap(),
+                    value
+                );
+            }
+        }
+        for value in [-3, -2, -1] {
+            assert_eq!(resolved_validators_threshold(value, Some(0)).unwrap(), 0);
+        }
     }
 
     fn header(number: u64, beneficiary: u8) -> (u64, Address) {

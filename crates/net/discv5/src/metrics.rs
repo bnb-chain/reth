@@ -1,4 +1,5 @@
 //! Tracks peer discovery for [`Discv5`](crate::Discv5).
+use crate::discv5;
 use metrics::{Counter, Gauge};
 use reth_metrics::Metrics;
 

@@ -9,14 +9,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(feature = "std"), no_std)]
 
+#[cfg(any(test, feature = "test-utils", feature = "witness"))]
 extern crate alloc;
 
 /// Cache database that reads from an underlying [`DatabaseRef`].
 /// Database adapters for payload building.
 pub mod cached;
-
-/// A marker that can be used to cancel execution.
-pub mod cancelled;
 
 /// Contains glue code for integrating reth database into revm's [Database].
 pub mod database;
@@ -33,3 +31,6 @@ pub use revm::{self, database::State, *};
 /// Helper types for execution witness generation.
 #[cfg(feature = "witness")]
 pub mod witness;
+
+#[cfg(feature = "std")]
+pub mod native_reads;

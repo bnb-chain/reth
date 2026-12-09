@@ -35,7 +35,14 @@ pub mod filter;
 pub mod metrics;
 pub mod network_stack_id;
 
-pub use discv5::{self, IpMode};
+pub use discv5::IpMode;
+/// Discovery service and associated wire types.
+pub mod discv5 {
+    pub use ::discv5::*;
+    pub use enr_v5 as enr;
+    pub use libp2p_identity;
+    pub use multiaddr;
+}
 
 pub use config::{
     BootNode, Config, ConfigBuilder, DEFAULT_COUNT_BOOTSTRAP_LOOKUPS, DEFAULT_DISCOVERY_V5_ADDR,
@@ -160,7 +167,7 @@ impl Discv5 {
     }
 
     /// Returns the local [`Enr`] of the service.
-    pub fn local_enr(&self) -> Enr<discv5::enr::CombinedKey> {
+    pub fn local_enr(&self) -> discv5::Enr {
         self.discv5.local_enr()
     }
 
@@ -363,19 +370,23 @@ impl Discv5 {
         enr: &discv5::Enr,
         socket: SocketAddr,
     ) -> Result<NodeRecord, Error> {
-        // ignore UDP socket advertised in ENR, use sender socket instead
+        // Use the sender's address as received so discovery IP bans match source sockets.
         let address = socket.ip();
         let udp_port = socket.port();
 
         let id = enr_to_discv4_id(enr).ok_or(Error::IncompatibleKeyType)?;
 
-        let tcp_port = (match self.rlpx_ip_mode {
-            IpMode::Ip4 => enr.tcp4(),
-            IpMode::Ip6 => enr.tcp6(),
-            IpMode::DualStack => unimplemented!("dual-stack support not implemented for rlpx"),
+        // The port must pair with the session socket's address, so select the
+        // ENR field by the socket's address family, not by the local node's
+        // RLPx listen family: an IPv4 session dials the `tcp` port, an IPv6
+        // session the `tcp6` port (falling back to `tcp`).
+        // Mapped IPv4 sessions use `tcp`, while the record retains the original socket address.
+        let tcp_port = (match address.to_canonical() {
+            IpAddr::V4(_) => enr.tcp4(),
+            IpAddr::V6(_) => enr.tcp6().or_else(|| enr.tcp4()),
         })
         .unwrap_or(
-            // tcp socket is missing from ENR, or is wrong IP version.
+            // tcp socket is missing from ENR for the session's address family.
             //
             // by default geth runs discv5 and discv4 behind the same udp port (the discv4 default
             // port 30303), so rlpx has a chance of successfully dialing the peer on its discv5
@@ -469,22 +480,36 @@ pub fn build_local_enr(
     sk: &SecretKey,
     config: &Config,
 ) -> (Enr<SecretKey>, NodeRecord, Option<&'static [u8]>, IpMode) {
-    let mut builder = discv5::enr::Enr::builder();
+    let mut builder = Enr::builder();
 
-    let Config { discv5_config, fork, tcp_socket, other_enr_kv_pairs, .. } = config;
+    let Config {
+        discv5_config,
+        fork,
+        tcp_socket,
+        advertised_ipv4,
+        advertised_ipv6,
+        other_enr_kv_pairs,
+        ..
+    } = config;
 
     let socket = {
         let v4 = crate::config::ipv4(&discv5_config.listen_config);
         let v6 = crate::config::ipv6(&discv5_config.listen_config);
 
+        // Prefer an explicit advertised IP for ENR IP fields. Listen sockets still supply UDP
+        // ports and determine which address-family fields are emitted.
         if let Some(addr) = v4 {
-            if *addr.ip() != Ipv4Addr::UNSPECIFIED {
+            if let Some(ip) = advertised_ipv4 {
+                builder.ip4(*ip);
+            } else if *addr.ip() != Ipv4Addr::UNSPECIFIED {
                 builder.ip4(*addr.ip());
             }
             builder.udp4(addr.port());
         }
         if let Some(addr) = v6 {
-            if *addr.ip() != Ipv6Addr::UNSPECIFIED {
+            if let Some(ip) = advertised_ipv6 {
+                builder.ip6(*ip);
+            } else if *addr.ip() != Ipv6Addr::UNSPECIFIED {
                 builder.ip6(*addr.ip());
             }
             builder.udp6(addr.port());
@@ -526,6 +551,13 @@ pub fn build_local_enr(
 }
 
 /// Bootstraps underlying [`discv5::Discv5`] node with configured peers.
+///
+/// Boot nodes given as an ENR are added to the kbuckets right away. Boot nodes given as an enode
+/// need their ENR requested over the wire first, which is driven in the background: an unreachable
+/// boot node only answers after the discv5 request timeout, and waiting for that would stall node
+/// startup.
+///
+/// Stays `async` because spawning those requests requires a tokio runtime context.
 pub async fn bootstrap(
     bootstrap_nodes: HashSet<BootNode>,
     discv5: &Arc<discv5::Discv5>,
@@ -559,7 +591,11 @@ pub async fn bootstrap(
     }
 
     // If a session is established, the ENR is added straight away to discv5 kbuckets
-    Ok(_ = join_all(enr_requests).await)
+    if !enr_requests.is_empty() {
+        task::spawn(join_all(enr_requests));
+    }
+
+    Ok(())
 }
 
 /// Backgrounds regular look up queries, in order to keep kbuckets populated.
@@ -672,7 +708,7 @@ pub async fn lookup(
     discv5: &discv5::Discv5,
     metrics: &DiscoveredPeersMetrics,
 ) {
-    metrics.set_total_sessions(discv5.metrics().active_sessions);
+    metrics.set_total_sessions(discv5::Discv5::metrics().active_sessions);
     metrics.set_total_kbucket_peers(
         discv5.with_kbuckets(|kbuckets| kbuckets.read().iter_ref().count()),
     );
@@ -705,8 +741,8 @@ pub async fn lookup(
 mod test {
     #![allow(deprecated)]
     use super::*;
-    use ::enr::{CombinedKey, EnrKey};
-    use discv5::ListenConfig;
+    use crate::discv5::ListenConfig;
+    use enr_v5::{CombinedKey, Enr, EnrKey};
     use rand_08::thread_rng;
     use reth_chainspec::MAINNET;
     use std::{
@@ -829,7 +865,7 @@ mod test {
         // test
 
         // add node_2 to discovery handle of node_1 (should add node to discv5 kbuckets)
-        let node_2_enr_reth_compatible_ty: Enr<SecretKey> =
+        let node_2_enr_reth_compatible_ty: ::enr::Enr<SecretKey> =
             EnrCombinedKeyWrapper(node_2_enr.clone()).into();
         node_1.add_node(node_2_enr_reth_compatible_ty).unwrap();
 
@@ -883,16 +919,101 @@ mod test {
         )
     }
 
+    #[test]
+    fn reachable_tcp_port_follows_session_address_family() {
+        // Regression test for https://github.com/paradigmxyz/reth/issues/27734:
+        // the TCP port paired with the session socket's IP must come from the
+        // ENR field of the *session's* address family, not the local node's
+        // RLPx listen family.
+        const TCP4_PORT: u16 = 30304;
+        const TCP6_PORT: u16 = 30306;
+        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_enr = Enr::builder().tcp4(TCP4_PORT).tcp6(TCP6_PORT).build(&remote_key).unwrap();
+
+        let v4_socket: SocketAddr = "127.0.0.1:30305".parse().unwrap();
+        let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
+
+        for local_mode in [IpMode::Ip4, IpMode::Ip6] {
+            let mut discv5 = discv5_noop();
+            discv5.rlpx_ip_mode = local_mode;
+
+            let record = discv5.try_into_reachable(&remote_enr, v4_socket).unwrap();
+            assert_eq!(
+                record.tcp_port, TCP4_PORT,
+                "v4 session with local mode {local_mode:?} must dial the tcp4 port"
+            );
+            assert_eq!(record.address, v4_socket.ip());
+            assert_eq!(record.udp_port, v4_socket.port());
+
+            let record = discv5.try_into_reachable(&remote_enr, v6_socket).unwrap();
+            assert_eq!(
+                record.tcp_port, TCP6_PORT,
+                "v6 session with local mode {local_mode:?} must dial the tcp6 port"
+            );
+            assert_eq!(record.address, v6_socket.ip());
+            assert_eq!(record.udp_port, v6_socket.port());
+        }
+    }
+
+    #[test]
+    fn reachable_ipv4_mapped_session_uses_tcp4() {
+        const TCP4_PORT: u16 = 30304;
+        const TCP6_PORT: u16 = 30306;
+        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_enr = Enr::builder().tcp4(TCP4_PORT).tcp6(TCP6_PORT).build(&remote_key).unwrap();
+        let mapped_socket: SocketAddr = "[::ffff:104.28.44.25]:9000".parse().unwrap();
+
+        for local_mode in [IpMode::Ip4, IpMode::Ip6] {
+            let mut discv5 = discv5_noop();
+            discv5.rlpx_ip_mode = local_mode;
+
+            let record = discv5.try_into_reachable(&remote_enr, mapped_socket).unwrap();
+            assert_eq!(record.tcp_port, TCP4_PORT);
+            assert_eq!(record.address, mapped_socket.ip());
+            assert_eq!(record.udp_port, mapped_socket.port());
+
+            let peer = discv5.on_discovered_peer(&remote_enr, mapped_socket).unwrap();
+            assert_eq!(peer.node_record, record);
+        }
+    }
+
+    #[test]
+    fn reachable_tcp_port_v6_session_falls_back_to_tcp4() {
+        // A v6 session whose ENR carries only a `tcp` (v4) port uses that port
+        // rather than the session's UDP port.
+        const TCP4_PORT: u16 = 30304;
+        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_enr = Enr::builder().tcp4(TCP4_PORT).build(&remote_key).unwrap();
+
+        let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
+
+        let mut discv5 = discv5_noop();
+        discv5.rlpx_ip_mode = IpMode::Ip6;
+        let record = discv5.try_into_reachable(&remote_enr, v6_socket).unwrap();
+        assert_eq!(record.tcp_port, TCP4_PORT);
+    }
+
+    #[test]
+    fn reachable_tcp_port_missing_falls_back_to_udp_port() {
+        // No TCP port in the ENR at all: keep the long-standing fallback to
+        // the session's UDP port, for either session family.
+        let remote_key = CombinedKey::generate_secp256k1();
+        let remote_enr = Enr::builder().build(&remote_key).unwrap();
+
+        let discv5 = discv5_noop();
+        let v4_socket: SocketAddr = "127.0.0.1:30305".parse().unwrap();
+        assert_eq!(discv5.try_into_reachable(&remote_enr, v4_socket).unwrap().tcp_port, 30305);
+        let v6_socket: SocketAddr = "[::1]:30307".parse().unwrap();
+        assert_eq!(discv5.try_into_reachable(&remote_enr, v6_socket).unwrap().tcp_port, 30307);
+    }
+
     // Copied from sigp/discv5 with slight modification (U256 type)
     // <https://github.com/sigp/discv5/blob/master/src/kbucket/key.rs#L89-L101>
     #[expect(unreachable_pub)]
     #[expect(unused)]
     mod sigp {
         use alloy_primitives::U256;
-        use enr::{
-            k256::sha2::digest::generic_array::{typenum::U32, GenericArray},
-            NodeId,
-        };
+        use enr_v5::NodeId;
 
         /// A `Key` is a cryptographic hash, identifying both the nodes participating in
         /// the Kademlia DHT, as well as records stored in the DHT.
@@ -906,7 +1027,7 @@ mod test {
         #[derive(Clone, Debug)]
         pub struct Key<T> {
             preimage: T,
-            hash: GenericArray<u8, U32>,
+            hash: [u8; 32],
         }
 
         impl<T> PartialEq for Key<T> {
@@ -925,7 +1046,7 @@ mod test {
 
         impl<T> Key<T> {
             /// Construct a new `Key` by providing the raw 32 byte hash.
-            pub const fn new_raw(preimage: T, hash: GenericArray<u8, U32>) -> Self {
+            pub const fn new_raw(preimage: T, hash: [u8; 32]) -> Self {
                 Self { preimage, hash }
             }
 
@@ -958,7 +1079,7 @@ mod test {
 
         impl From<NodeId> for Key<NodeId> {
             fn from(node_id: NodeId) -> Self {
-                Self { preimage: node_id, hash: *GenericArray::from_slice(&node_id.raw()) }
+                Self { preimage: node_id, hash: node_id.raw() }
             }
         }
 
@@ -1006,7 +1127,7 @@ mod test {
     #[test]
     fn get_fork_id_with_different_network_stack_ids() {
         let fork_id = MAINNET.latest_fork_id();
-        let sk = SecretKey::new(&mut thread_rng());
+        let sk = CombinedKey::generate_secp256k1();
 
         // Test 1: ENR with OPEL fork ID, Discv5 configured for OPEL
         let enr_with_opel = Enr::builder()

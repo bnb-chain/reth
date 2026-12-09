@@ -1,5 +1,6 @@
 //! Predicates to constrain peer lookups.
 
+use crate::discv5;
 use std::collections::HashSet;
 
 use derive_more::Constructor;
@@ -66,7 +67,7 @@ impl MustNotIncludeKeys {
     /// Returns `true` if [`Enr`](discv5::Enr) passes filtering rules.
     pub fn filter(&self, enr: &discv5::Enr) -> FilterOutcome {
         for key in &self.keys {
-            if matches!(key.filter(enr), FilterOutcome::Ok) {
+            if key.filter(enr).is_ok() {
                 return FilterOutcome::Ignore {
                     reason: format!(
                         "{} forks not allowed",
@@ -90,9 +91,11 @@ impl MustNotIncludeKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NetworkStackId;
+    use crate::{
+        discv5::enr::{CombinedKey, Enr},
+        NetworkStackId,
+    };
     use alloy_rlp::Bytes;
-    use discv5::enr::{CombinedKey, Enr};
 
     #[test]
     fn must_not_include_key_filter() {
