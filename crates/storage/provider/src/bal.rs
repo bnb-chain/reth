@@ -150,6 +150,10 @@ impl BalStore for InMemoryBalStore {
         Ok(self.inner.write().prune(self.config.in_memory_retention, tip))
     }
 
+    fn prune_before(&self, floor: BlockNumber) -> ProviderResult<usize> {
+        Ok(self.inner.write().prune(Some(PruneMode::Before(floor)), floor))
+    }
+
     fn get_by_hashes(&self, block_hashes: &[BlockHash]) -> ProviderResult<Vec<Option<Bytes>>> {
         let inner = self.inner.read();
         let mut result = Vec::with_capacity(block_hashes.len());
@@ -182,6 +186,21 @@ impl BalStore for InMemoryBalStore {
 
         Ok(())
     }
+}
+
+/// Returns the inclusive floor for BALs anchored at the durable, canonical finalized header.
+pub fn finalized_bal_floor<P>(provider: &P, distance: u64) -> ProviderResult<u64>
+where
+    P: reth_storage_api::ChainStateBlockReader + reth_storage_api::HeaderProvider,
+{
+    use alloy_consensus::BlockHeader;
+    let Some(number) = provider.last_finalized_block_number()? else { return Ok(0) };
+    let floor = number.saturating_sub(distance);
+    if floor == 0 {
+        return Ok(0)
+    }
+    let Some(header) = provider.header_by_number(number)? else { return Ok(0) };
+    Ok(if header.block_access_list_hash().is_some() { floor } else { 0 })
 }
 
 #[cfg(test)]

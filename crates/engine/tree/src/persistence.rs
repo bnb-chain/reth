@@ -235,8 +235,7 @@ where
             provider_rw.commit()?;
             let pruned_bals = self
                 .provider
-                .bal_store()
-                .prune(block_number)
+                .prune_block_access_lists(block_number)
                 .inspect_err(|err| {
                     warn!(target: "engine::persistence", tip=?block_number, ?err, "Failed to prune BAL store");
                 })

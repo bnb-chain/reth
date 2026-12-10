@@ -27,6 +27,8 @@ const DEFAULT_BAL_BUFFER_RETENTION_DISTANCE: u64 = 32;
 /// read cache until its shorter retention window expires.
 #[derive(Clone)]
 pub struct RocksDBBalStore {
+    /// Number of recent blocks whose persisted BALs are retained.
+    retention_distance: u64,
     /// Number of recent blocks retained in the in-memory buffer.
     buffer_retention_distance: u64,
     /// `RocksDB` provider used for persisted BAL reads and writes.
@@ -46,10 +48,31 @@ impl RocksDBBalStore {
     /// This does not change the EIP-defined retention distance for persisted BALs.
     pub fn with_buffer_retention_distance(rocksdb: RocksDBProvider, blocks: u64) -> Self {
         Self {
+            retention_distance: BAL_RETENTION_PERIOD_SLOTS,
             buffer_retention_distance: blocks,
             rocksdb,
             buffer: Arc::new(RwLock::new(RocksDBBalStoreBuffer::default())),
         }
+    }
+
+    /// Caps the persisted BAL retention at the block bodies prune distance, if it is shorter.
+    ///
+    /// A node that prunes bodies earlier already keeps less history than EIP-7928 requires, so its
+    /// BALs need not outlive the bodies. [`PruneMode::Full`] keeps `minimum_pruning_distance`
+    /// blocks, which is never less than the pruner keeps for bodies.
+    pub fn with_bodies_prune_mode(
+        mut self,
+        mode: Option<PruneMode>,
+        minimum_pruning_distance: u64,
+    ) -> Self {
+        let distance = match mode {
+            Some(PruneMode::Full) => minimum_pruning_distance,
+            Some(PruneMode::Distance(distance)) => distance,
+            // `Before` is a fixed block, not a distance; BALs below it expire with the EIP window.
+            Some(PruneMode::Before(_)) | None => return self,
+        };
+        self.retention_distance = self.retention_distance.min(distance);
+        self
     }
 
     #[cfg(test)]
@@ -57,8 +80,7 @@ impl RocksDBBalStore {
         &self.rocksdb
     }
 
-    fn keys_to_prune(&self, tip: BlockNumber) -> ProviderResult<Vec<StoredBlockAccessListKey>> {
-        let retention = PruneMode::Distance(BAL_RETENTION_PERIOD_SLOTS);
+    fn keys_to_prune(&self, floor: BlockNumber) -> ProviderResult<Vec<StoredBlockAccessListKey>> {
         let mut keys = Vec::new();
         let iter = self.rocksdb.raw_key_iter_from::<tables::BlockAccessLists>(
             StoredBlockAccessListKey::first_at_number(0),
@@ -68,7 +90,7 @@ impl RocksDBBalStore {
             let key_bytes = key_bytes?;
             let key = StoredBlockAccessListKey::decode(&key_bytes)
                 .map_err(|_| ProviderError::Database(DatabaseError::Decode))?;
-            if !retention.should_prune(key.number(), tip) {
+            if key.number() >= floor {
                 break
             }
             keys.push(key);
@@ -125,6 +147,7 @@ impl RocksDBBalStore {
 impl std::fmt::Debug for RocksDBBalStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RocksDBBalStore")
+            .field("retention_distance", &self.retention_distance)
             .field("buffer_retention_distance", &self.buffer_retention_distance)
             .field("rocksdb", &self.rocksdb)
             .finish_non_exhaustive()
@@ -175,7 +198,11 @@ impl BalStore for RocksDBBalStore {
     }
 
     fn prune(&self, tip: BlockNumber) -> ProviderResult<usize> {
-        let keys = self.keys_to_prune(tip)?;
+        self.prune_before(tip.saturating_sub(self.retention_distance))
+    }
+
+    fn prune_before(&self, floor: BlockNumber) -> ProviderResult<usize> {
+        let keys = self.keys_to_prune(floor)?;
         let pruned = self.delete_keys(&keys)?;
         self.buffer.write().remove_keys(&keys);
         Ok(pruned)
@@ -471,6 +498,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_floor_keeps_boundary_after_reopen() {
+        let (dir, store) = test_store();
+        let old = NumHash::new(655_999, B256::with_last_byte(1));
+        let boundary = NumHash::new(656_000, B256::with_last_byte(2));
+        let bal = Bytes::from_static(&[0xc0]);
+        for id in [old, boundary] {
+            store.insert(id, RawBal::from(bal.clone())).unwrap();
+        }
+        store.flush(&[old, boundary]).unwrap();
+        assert_eq!(store.prune_before(boundary.number).unwrap(), 1);
+        drop(store);
+        let rocksdb = RocksDBBuilder::new(dir.path()).with_default_tables().build().unwrap();
+        let reopened = RocksDBBalStore::new(rocksdb);
+        assert_eq!(reopened.get_by_hash(old.hash).unwrap(), None);
+        assert_eq!(reopened.get_by_hash(boundary.hash).unwrap(), Some(bal));
+        assert_eq!(reopened.prune_before(boundary.number).unwrap(), 0);
+        assert_eq!(reopened.prune_before(boundary.number + 1).unwrap(), 1);
+    }
+
+    #[test]
     fn prune_uses_eip_retention() {
         let (_dir, store) = test_store();
         let old_hash = B256::with_last_byte(1);
@@ -491,6 +538,31 @@ mod tests {
             read_many(&store, &[NumHash::new(1, old_hash), NumHash::new(2, retained_hash)]),
             vec![None, Some(retained_bal)]
         );
+    }
+
+    #[test]
+    fn prune_caps_retention_at_bodies_distance() {
+        let (_dir, store) = test_store();
+        let store = store.with_bodies_prune_mode(Some(PruneMode::Distance(10)), 100);
+        let old = NumHash::new(1, B256::with_last_byte(1));
+        let retained = NumHash::new(2, B256::with_last_byte(2));
+        let retained_bal = Bytes::from_static(&[0xc1, 0x02]);
+
+        store.insert(old, RawBal::from(Bytes::from_static(&[0xc1, 0x01]))).unwrap();
+        store.insert(retained, RawBal::from(retained_bal.clone())).unwrap();
+        store.flush(&[old, retained]).unwrap();
+
+        assert_eq!(store.prune(12).unwrap(), 1);
+        assert_eq!(disk_bal(&store, old), None);
+        assert_eq!(disk_bal(&store, retained), Some(retained_bal));
+
+        let (_dir, store) = test_store();
+        let store = store.with_bodies_prune_mode(Some(PruneMode::Full), 100);
+        assert_eq!(store.retention_distance, 100);
+
+        let (_dir, store) = test_store();
+        let store = store.with_bodies_prune_mode(Some(PruneMode::Distance(u64::MAX)), 100);
+        assert_eq!(store.retention_distance, BAL_RETENTION_PERIOD_SLOTS);
     }
 
     #[test]

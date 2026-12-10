@@ -586,6 +586,21 @@ impl<N: NodeTypesWithDB> NodePrimitivesProvider for ProviderFactory<N> {
     type Primitives = N::Primitives;
 }
 
+impl<N: ProviderNodeTypes> ProviderFactory<N> {
+    /// Prunes durable BALs at the chain's configured anchor.
+    pub fn prune_block_access_lists(&self, persisted_tip: BlockNumber) -> ProviderResult<usize> {
+        let Some(distance) = self.chain_spec.finalized_bal_retention_distance() else {
+            return self.bal_store.prune(persisted_tip)
+        };
+        let provider = self.database_provider_ro()?;
+        let floor = crate::finalized_bal_floor(&provider, distance)?;
+        if floor == 0 {
+            return Ok(0)
+        }
+        self.bal_store.prune_before(floor)
+    }
+}
+
 impl<N: ProviderNodeTypes> BalProvider for ProviderFactory<N> {
     fn bal_store(&self) -> &BalStoreHandle {
         &self.bal_store
@@ -1065,6 +1080,33 @@ mod tests {
     fn common_history_provider() {
         let factory = create_test_provider_factory();
         let _ = factory.latest();
+    }
+
+    #[test]
+    fn bal_floor_requires_a_finalized_canonical_bal_header() {
+        use crate::{ChainStateBlockReader, ChainStateBlockWriter};
+        let factory = create_test_provider_factory();
+        let provider = factory.database_provider_rw().unwrap();
+        let static_files = provider.static_file_provider();
+        let mut writer = static_files.latest_writer(StaticFileSegment::Headers).unwrap();
+        for number in 0..=3 {
+            let header = alloy_consensus::Header {
+                number,
+                block_access_list_hash: (number >= 2).then_some(B256::ZERO),
+                ..Default::default()
+            };
+            writer.append_header(&header, &header.hash_slow()).unwrap();
+        }
+        writer.commit().unwrap();
+        drop(writer);
+
+        provider.save_safe_block_number(3).unwrap();
+        assert_eq!(provider.last_finalized_block_number().unwrap(), None);
+        assert_eq!(crate::finalized_bal_floor(&provider, 1).unwrap(), 0);
+        for (finalized, floor) in [(1, 0), (2, 1), (3, 2)] {
+            provider.save_finalized_block_number(finalized).unwrap();
+            assert_eq!(crate::finalized_bal_floor(&provider, 1).unwrap(), floor);
+        }
     }
 
     #[test]
