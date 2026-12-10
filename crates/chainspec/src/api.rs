@@ -38,6 +38,12 @@ pub trait EthChainSpec: Send + Sync + Unpin + Debug {
     /// The delete limit for pruner, per run.
     fn prune_delete_limit(&self) -> usize;
 
+    /// Optional durable BAL retention distance measured from the finalized Amsterdam block.
+    /// By default the BAL store applies its Ethereum retention policy at the persisted tip.
+    fn finalized_bal_retention_distance(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns a string representation of the hardforks.
     fn display_hardforks(&self) -> Box<dyn Display>;
 

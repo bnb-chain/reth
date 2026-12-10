@@ -150,6 +150,10 @@ impl BalStore for InMemoryBalStore {
         Ok(self.inner.write().prune(self.config.in_memory_retention, tip))
     }
 
+    fn prune_before(&self, floor: BlockNumber) -> ProviderResult<usize> {
+        Ok(self.inner.write().prune(Some(PruneMode::Before(floor)), floor))
+    }
+
     fn get_by_hashes(&self, block_hashes: &[BlockHash]) -> ProviderResult<Vec<Option<Bytes>>> {
         let inner = self.inner.read();
         let mut result = Vec::with_capacity(block_hashes.len());
