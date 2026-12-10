@@ -80,8 +80,7 @@ impl RocksDBBalStore {
         &self.rocksdb
     }
 
-    fn keys_to_prune(&self, tip: BlockNumber) -> ProviderResult<Vec<StoredBlockAccessListKey>> {
-        let retention = PruneMode::Distance(self.retention_distance);
+    fn keys_to_prune(&self, floor: BlockNumber) -> ProviderResult<Vec<StoredBlockAccessListKey>> {
         let mut keys = Vec::new();
         let iter = self.rocksdb.raw_key_iter_from::<tables::BlockAccessLists>(
             StoredBlockAccessListKey::first_at_number(0),
@@ -91,7 +90,7 @@ impl RocksDBBalStore {
             let key_bytes = key_bytes?;
             let key = StoredBlockAccessListKey::decode(&key_bytes)
                 .map_err(|_| ProviderError::Database(DatabaseError::Decode))?;
-            if !retention.should_prune(key.number(), tip) {
+            if key.number() >= floor {
                 break
             }
             keys.push(key);
@@ -199,7 +198,11 @@ impl BalStore for RocksDBBalStore {
     }
 
     fn prune(&self, tip: BlockNumber) -> ProviderResult<usize> {
-        let keys = self.keys_to_prune(tip)?;
+        self.prune_before(tip.saturating_sub(self.retention_distance))
+    }
+
+    fn prune_before(&self, floor: BlockNumber) -> ProviderResult<usize> {
+        let keys = self.keys_to_prune(floor)?;
         let pruned = self.delete_keys(&keys)?;
         self.buffer.write().remove_keys(&keys);
         Ok(pruned)
@@ -492,6 +495,24 @@ mod tests {
             read_many(&store, &[NumHash::new(1, empty_hash), NumHash::new(1, missing_hash)]),
             vec![Some(empty_bal), None]
         );
+    }
+
+    #[test]
+    fn explicit_floor_keeps_boundary_after_reopen() {
+        let (_dir, store) = test_store();
+        let old = NumHash::new(655_999, B256::with_last_byte(1));
+        let boundary = NumHash::new(656_000, B256::with_last_byte(2));
+        let bal = Bytes::from_static(&[0xc0]);
+        for id in [old, boundary] {
+            store.insert(id, RawBal::from(bal.clone())).unwrap();
+        }
+        store.flush(&[old, boundary]).unwrap();
+        assert_eq!(store.prune_before(boundary.number).unwrap(), 1);
+        let reopened = RocksDBBalStore::new(store.rocksdb_provider().clone());
+        assert_eq!(reopened.get_by_hash(old.hash).unwrap(), None);
+        assert_eq!(reopened.get_by_hash(boundary.hash).unwrap(), Some(bal));
+        assert_eq!(reopened.prune_before(boundary.number).unwrap(), 0);
+        assert_eq!(reopened.prune_before(boundary.number + 1).unwrap(), 1);
     }
 
     #[test]

@@ -586,6 +586,28 @@ impl<N: NodeTypesWithDB> NodePrimitivesProvider for ProviderFactory<N> {
     type Primitives = N::Primitives;
 }
 
+impl<N: ProviderNodeTypes> ProviderFactory<N> {
+    /// Prunes durable BALs at the chain's configured anchor.
+    pub fn prune_block_access_lists(&self, persisted_tip: BlockNumber) -> ProviderResult<usize> {
+        let Some(distance) = self.chain_spec.finalized_bal_retention_distance() else {
+            return self.bal_store.prune(persisted_tip)
+        };
+        let provider = self.database_provider_ro()?;
+        // Use the durable finality marker and the canonical header in the same read transaction.
+        let Some(number) = provider.last_finalized_block_number()? else { return Ok(0) };
+        let floor = number.saturating_sub(distance);
+        if floor == 0 || number > persisted_tip {
+            return Ok(0)
+        }
+        let Some(header) = provider.header_by_number(number)? else { return Ok(0) };
+        // A validated pre-activation header has no consensus BAL commitment.
+        if header.block_access_list_hash().is_none() {
+            return Ok(0)
+        }
+        self.bal_store.prune_before(floor)
+    }
+}
+
 impl<N: ProviderNodeTypes> BalProvider for ProviderFactory<N> {
     fn bal_store(&self) -> &BalStoreHandle {
         &self.bal_store

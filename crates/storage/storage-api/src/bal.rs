@@ -40,6 +40,11 @@ pub trait BalStore: Send + Sync + 'static {
     /// Returns the number of BALs pruned.
     fn prune(&self, tip: BlockNumber) -> ProviderResult<usize>;
 
+    /// Removes only entries strictly below the supplied floor. Other stores may retain more.
+    fn prune_before(&self, _floor: BlockNumber) -> ProviderResult<usize> {
+        Ok(0)
+    }
+
     /// Fetch BALs for the given block hashes.
     ///
     /// The returned vector must align with `block_hashes`.
@@ -155,6 +160,11 @@ impl BalStoreHandle {
     #[inline]
     pub fn prune(&self, tip: BlockNumber) -> ProviderResult<usize> {
         self.inner.prune(tip)
+    }
+
+    /// Prunes entries strictly below the chain-specific retention floor.
+    pub fn prune_before(&self, floor: BlockNumber) -> ProviderResult<usize> {
+        self.inner.prune_before(floor)
     }
 
     /// Fetch BALs for the given block hashes.
