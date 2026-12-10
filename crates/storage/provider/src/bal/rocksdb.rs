@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn explicit_floor_keeps_boundary_after_reopen() {
-        let (_dir, store) = test_store();
+        let (dir, store) = test_store();
         let old = NumHash::new(655_999, B256::with_last_byte(1));
         let boundary = NumHash::new(656_000, B256::with_last_byte(2));
         let bal = Bytes::from_static(&[0xc0]);
@@ -508,7 +508,9 @@ mod tests {
         }
         store.flush(&[old, boundary]).unwrap();
         assert_eq!(store.prune_before(boundary.number).unwrap(), 1);
-        let reopened = RocksDBBalStore::new(store.rocksdb_provider().clone());
+        drop(store);
+        let rocksdb = RocksDBBuilder::new(dir.path()).with_default_tables().build().unwrap();
+        let reopened = RocksDBBalStore::new(rocksdb);
         assert_eq!(reopened.get_by_hash(old.hash).unwrap(), None);
         assert_eq!(reopened.get_by_hash(boundary.hash).unwrap(), Some(bal));
         assert_eq!(reopened.prune_before(boundary.number).unwrap(), 0);
