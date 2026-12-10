@@ -374,7 +374,11 @@ where
             {
                 return Err(StageError::Block {
                     block: Box::new(block.block_with_parent()),
-                    error: BlockErrorKind::Validation(err),
+                    error: if self.consensus.is_transient_error(&err) {
+                        BlockErrorKind::TransientValidation(err)
+                    } else {
+                        BlockErrorKind::Validation(err)
+                    },
                 })
             }
             results.push(result);
