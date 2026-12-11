@@ -131,6 +131,15 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// Inserts multiple blob sidecars into the store
     fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError>;
 
+    /// Publishes a batch durably before the caller commits the corresponding blocks.
+    /// Stores without durable backing must reject this operation.
+    fn insert_all_durable(
+        &self,
+        _txs: Vec<(B256, PooledBlobSidecar)>,
+    ) -> Result<(), BlobStoreError> {
+        Err(BlobStoreError::Other("durable blob storage is unavailable".into()))
+    }
+
     /// Deletes the blob sidecar from the store
     fn delete(&self, tx: B256) -> Result<(), BlobStoreError>;
 

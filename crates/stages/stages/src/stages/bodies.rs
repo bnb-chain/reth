@@ -277,6 +277,41 @@ mod tests {
 
     stage_test_suite_ext!(BodyTestRunner, body);
 
+    #[tokio::test]
+    async fn checkpoint_waits_for_downloaded_body() {
+        use reth_provider::{
+            test_utils::MockNodeTypesWithDB, StageCheckpointReader, StageCheckpointWriter,
+        };
+        use reth_stages_api::Pipeline;
+        use reth_static_file::StaticFileProducer;
+
+        let mut runner = BodyTestRunner::default();
+        let checkpoint = StageCheckpoint::new(1);
+        runner.seed_execution(ExecInput { checkpoint: Some(checkpoint), target: Some(2) }).unwrap();
+        let factory = runner.db().factory.clone();
+        let provider = factory.provider_rw().unwrap();
+        provider.save_stage_checkpoint(StageId::Bodies, checkpoint).unwrap();
+        provider.commit().unwrap();
+
+        let mut stage = runner.stage();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        stage.downloader.wait_for_response = Some(wait);
+        let mut pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
+            .add_stage(stage)
+            .with_max_block(2)
+            .build(factory.clone(), StaticFileProducer::new(factory.clone(), Default::default()));
+        let mut pass = std::pin::pin!(pipeline.run_loop());
+
+        // The downloader is still waiting for a usable response. Read via a fresh DB transaction.
+        assert!(futures_util::poll!(&mut pass).is_pending());
+        let read_checkpoint =
+            || factory.provider().unwrap().get_stage_checkpoint(StageId::Bodies).unwrap().unwrap();
+        assert_eq!(read_checkpoint(), checkpoint);
+        release.send(()).unwrap();
+        pass.await.unwrap();
+        assert_eq!(read_checkpoint().block_number, 2);
+    }
+
     /// Checks that the stage downloads at most `batch_size` blocks.
     #[tokio::test]
     async fn partial_body_download() {
@@ -838,6 +873,7 @@ mod tests {
             responses: B256Map<BlockBody>,
             headers: VecDeque<SealedHeader>,
             batch_size: u64,
+            pub(super) wait_for_response: Option<tokio::sync::oneshot::Receiver<()>>,
         }
 
         impl TestBodyDownloader {
@@ -846,7 +882,13 @@ mod tests {
                 responses: B256Map<BlockBody>,
                 batch_size: u64,
             ) -> Self {
-                Self { provider_factory, responses, headers: VecDeque::default(), batch_size }
+                Self {
+                    provider_factory,
+                    responses,
+                    headers: VecDeque::default(),
+                    batch_size,
+                    wait_for_response: None,
+                }
             }
         }
 
@@ -857,6 +899,9 @@ mod tests {
                 &mut self,
                 range: RangeInclusive<BlockNumber>,
             ) -> DownloadResult<()> {
+                if self.wait_for_response.is_some() && !self.headers.is_empty() {
+                    return Ok(())
+                }
                 let static_file_provider = self.provider_factory.static_file_provider();
 
                 for header in static_file_provider.fetch_range_iter(
@@ -875,8 +920,13 @@ mod tests {
 
         impl Stream for TestBodyDownloader {
             type Item = BodyDownloaderResult<Block>;
-            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
                 let this = self.get_mut();
+
+                if let Some(wait) = &mut this.wait_for_response {
+                    std::task::ready!(std::future::Future::poll(Pin::new(wait), cx)).unwrap();
+                    this.wait_for_response = None;
+                }
 
                 if this.headers.is_empty() {
                     return Poll::Ready(None)
