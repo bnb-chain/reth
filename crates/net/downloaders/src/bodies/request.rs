@@ -298,7 +298,7 @@ mod tests {
         let client = Arc::new(
             TestBodiesClient::default()
                 .with_first_response(vec![body.clone()])
-                .with_bodies([(header.hash(), body.clone())].into_iter().collect()),
+                .with_bodies(std::iter::once((header.hash(), body.clone())).collect()),
         );
         let consensus = Arc::new(TestConsensus::default());
         consensus.set_fail_downloaded_body(true);
