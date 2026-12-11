@@ -259,11 +259,10 @@ impl BlobStore for DiskFileBlobStore {
         sync_blob_directory(&self.inner.blob_dir)?;
         if !self.inner.parent_synced.load(Ordering::Acquire) {
             // The blobstore directory itself may be new under the chain data directory.
-            let path = self
-                .inner
-                .blob_dir
-                .canonicalize()
-                .map_err(|err| DiskFileBlobStoreError::Open(self.inner.blob_dir.clone(), err))?;
+            let path =
+                self.inner.blob_dir.canonicalize().map_err(|err| {
+                    DiskFileBlobStoreError::Open(self.inner.blob_dir.clone(), err)
+                })?;
             if let Some(parent) = path.parent() {
                 sync_blob_directory(parent)?;
             }
