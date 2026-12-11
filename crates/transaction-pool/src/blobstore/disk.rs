@@ -17,7 +17,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime},
@@ -70,6 +70,14 @@ impl DiskFileBlobStore {
         // retention window); the pool maintenance task handles delayed deletion
         // via FINALIZED_BLOCK_OFFSET once blocks age out.
         inner.create_blob_dir()?;
+        // Persist the blobstore entry in the chain data directory on every open. An earlier
+        // process may have created the directory and exited before syncing its parent.
+        let dir = &inner.blob_dir;
+        let path =
+            dir.canonicalize().map_err(|err| DiskFileBlobStoreError::Open(dir.clone(), err))?;
+        if let Some(parent) = path.parent() {
+            sync_blob_directory(parent)?;
+        }
 
         Ok(Self { inner: Arc::new(inner) })
     }
@@ -257,17 +265,6 @@ impl BlobStore for DiskFileBlobStore {
         // One directory sync publishes all renames in this batch, including names reused
         // from earlier, unsynced pool inserts. A retry must perform this step again.
         sync_blob_directory(&self.inner.blob_dir)?;
-        if !self.inner.parent_synced.load(Ordering::Acquire) {
-            // The blobstore directory itself may be new under the chain data directory.
-            let path =
-                self.inner.blob_dir.canonicalize().map_err(|err| {
-                    DiskFileBlobStoreError::Open(self.inner.blob_dir.clone(), err)
-                })?;
-            if let Some(parent) = path.parent() {
-                sync_blob_directory(parent)?;
-            }
-            self.inner.parent_synced.store(true, Ordering::Release);
-        }
         Ok(())
     }
 
@@ -519,13 +516,22 @@ impl BlobStore for DiskFileBlobStore {
 }
 
 fn sync_blob_directory(path: &Path) -> Result<(), DiskFileBlobStoreError> {
-    fs::File::open(path)
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Opening a directory requires backup semantics; FlushFileBuffers needs write access.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options
+        .open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(|err| DiskFileBlobStoreError::SyncDirectory(path.to_owned(), err))
 }
 
 struct DiskFileBlobStoreInner {
-    parent_synced: AtomicBool,
     blob_dir: PathBuf,
     blob_cache: Mutex<LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, ByLength>>,
     size_tracker: BlobStoreSize,
@@ -544,7 +550,6 @@ impl DiskFileBlobStoreInner {
     fn new(blob_dir: PathBuf, max_length: u32) -> Self {
         Self {
             blob_dir,
-            parent_synced: Default::default(),
             blob_cache: Mutex::new(LruMap::new(ByLength::new(max_length))),
             size_tracker: Default::default(),
             file_lock: Default::default(),
@@ -1208,6 +1213,33 @@ mod tests {
         for (tx, blob) in blobs {
             assert_eq!(reopened.get(tx).unwrap().as_deref(), Some(&blob));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_syncs_parent_for_new_and_existing_blob_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let chain = tempfile::tempdir().unwrap();
+        let blobs = chain.path().join("blobstore");
+        let permissions = fs::metadata(chain.path()).unwrap().permissions();
+        // Creation and traversal work, but opening the parent for sync requires read access.
+        fs::set_permissions(chain.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let can_read_parent = fs::File::open(chain.path()).is_ok();
+        let first = DiskFileBlobStore::open(&blobs, Default::default());
+        let created = blobs.is_dir();
+        let second = DiskFileBlobStore::open(&blobs, Default::default());
+        fs::set_permissions(chain.path(), permissions).unwrap();
+
+        assert!(created);
+        for result in [first, second] {
+            if can_read_parent {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(DiskFileBlobStoreError::SyncDirectory(_, _))));
+            }
+        }
+        DiskFileBlobStore::open(blobs, Default::default()).unwrap();
     }
 
     #[cfg(unix)]
