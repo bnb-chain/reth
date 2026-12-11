@@ -9,6 +9,7 @@ use reth_primitives_traits::{Block, NodePrimitives, RecoveredBlock, SealedBlock,
 pub struct TestConsensus {
     /// Flag whether the header validation should purposefully fail
     fail_validation: AtomicBool,
+    fail_downloaded_body: AtomicBool,
     /// Separate flag for setting whether `validate_body_against_header` should fail. It is needed
     /// for testing networking logic for which the body failing this check is getting completely
     /// rejected while more high-level failures are handled by the sync logic.
@@ -22,6 +23,7 @@ impl Default for TestConsensus {
     fn default() -> Self {
         Self {
             fail_validation: AtomicBool::new(false),
+            fail_downloaded_body: AtomicBool::new(false),
             fail_body_against_header: AtomicBool::new(false),
             fail_header_against_parent: AtomicBool::new(false),
         }
@@ -39,6 +41,11 @@ impl TestConsensus {
         self.fail_validation.store(val, Ordering::SeqCst);
         self.fail_body_against_header.store(val, Ordering::SeqCst);
         self.fail_header_against_parent.store(val, Ordering::SeqCst);
+    }
+
+    /// Set whether validation of downloaded auxiliary data should fail.
+    pub fn set_fail_downloaded_body(&self, val: bool) {
+        self.fail_downloaded_body.store(val, Ordering::SeqCst);
     }
 
     /// Returns the body validation flag.
@@ -85,6 +92,18 @@ impl<B: Block> Consensus<B> for TestConsensus {
         _header: &SealedHeader<B::Header>,
     ) -> Result<(), ConsensusError> {
         if self.fail_body_against_header() {
+            Err(ConsensusError::BaseFeeMissing)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_downloaded_body(
+        &self,
+        _header: &SealedHeader<B::Header>,
+        _body: &mut B::Body,
+    ) -> Result<(), ConsensusError> {
+        if self.fail_downloaded_body.load(Ordering::SeqCst) {
             Err(ConsensusError::BaseFeeMissing)
         } else {
             Ok(())

@@ -285,26 +285,28 @@ impl<B: FullBlock<Header: reth_primitives_traits::BlockHeader>> FromReader
                         }
                         self.consensus.validate_block_pre_execution(&block)
                     });
+                let (header, mut body) = block.split_sealed_header_body();
+                let validation = validation
+                    .and_then(|_| self.consensus.validate_downloaded_body(&header, &mut body));
                 if let Err(err) = validation {
                     if !self.skip_invalid_blocks {
                         return Err(err.into())
                     }
                     warn!(target: "downloaders::file",
-                        block_number = block.number(),
-                        block_hash = %block.hash(),
+                        block_number = header.number(),
+                        block_hash = %header.hash(),
                         %err,
                         "skipping invalid block while decoding file"
                     );
                     continue
                 }
                 if parent_header.is_some() {
-                    parent_header = Some(block.sealed_header().clone());
+                    parent_header = Some(header.clone());
                 }
 
                 // add to the internal maps
-                let block_hash = block.hash();
-                let block_number = block.number();
-                let (header, body) = block.split_sealed_header_body();
+                let block_hash = header.hash();
+                let block_number = header.number();
                 headers.insert(block_number, header.unseal());
                 hash_to_number.insert(block_hash, block_number);
                 bodies.insert(block_hash, body);
@@ -721,6 +723,34 @@ mod tests {
         fs::File,
         io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
     };
+
+    #[tokio::test]
+    async fn unavailable_file_body_obeys_import_error_policy() {
+        let consensus = Arc::new(TestConsensus::default());
+        consensus.set_fail_downloaded_body(true);
+        for skip_invalid in [false, true] {
+            let (file, _, _) = generate_bodies_file(1..=1).await;
+            let len = file.metadata().await.unwrap().len();
+            let mut reader = ChunkedFileReader::from_file(file, len, false).await.unwrap();
+            let result = reader
+                .next_chunk_with_invalid_block_handling::<Block>(
+                    consensus.clone(),
+                    None,
+                    skip_invalid,
+                )
+                .await;
+            if skip_invalid {
+                assert_eq!(result.unwrap().unwrap().headers_len(), 0);
+                let end = reader.next_chunk::<Block>(consensus.clone(), None).await.unwrap();
+                assert!(end.is_none());
+            } else {
+                assert_matches!(
+                    result,
+                    Err(FileClientError::Consensus(ConsensusError::BaseFeeMissing))
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn streams_bodies_from_buffer() {

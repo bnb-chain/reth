@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 #[derive(Debug, Default)]
 pub struct TestBodiesClient {
     bodies: Arc<Mutex<B256Map<BlockBody>>>,
+    first_response: Option<Vec<BlockBody>>,
     should_delay: bool,
     max_batch_size: Option<usize>,
     times_requested: AtomicU64,
@@ -30,6 +31,12 @@ pub struct TestBodiesClient {
 impl TestBodiesClient {
     pub(crate) fn with_bodies(mut self, bodies: B256Map<BlockBody>) -> Self {
         self.bodies = Arc::new(Mutex::new(bodies));
+        self
+    }
+
+    /// Return a scripted response immediately, then yield once before serving retries from the map.
+    pub(crate) fn with_first_response(mut self, bodies: Vec<BlockBody>) -> Self {
+        self.first_response = Some(bodies);
         self
     }
 
@@ -91,10 +98,19 @@ impl BodiesClient for TestBodiesClient {
         let bodies = self.bodies.clone();
         let max_batch_size = self.max_batch_size;
 
-        self.times_requested.fetch_add(1, Ordering::Relaxed);
+        let previous_requests = self.times_requested.fetch_add(1, Ordering::Relaxed);
+        if previous_requests == 0 &&
+            let Some(response) = self.first_response.clone()
+        {
+            return Box::pin(async move { Ok((PeerId::default(), response).into()) })
+        }
+        let scripted_retry = self.first_response.is_some();
         let should_respond_empty = self.should_respond_empty();
 
         Box::pin(async move {
+            if scripted_retry {
+                tokio::task::yield_now().await;
+            }
             if should_respond_empty {
                 return Ok((PeerId::default(), vec![]).into())
             }

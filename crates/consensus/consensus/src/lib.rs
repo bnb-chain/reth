@@ -112,6 +112,17 @@ pub trait Consensus<B: Block>: HeaderValidator<B::Header> {
     /// Note: validating blocks does not include other validations of the Consensus
     fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError>;
 
+    /// Check auxiliary data supplied with a downloaded body before accepting the response.
+    /// A failure applies to this response. Implementations may discard expired auxiliary data
+    /// but must preserve all fields committed to by the header.
+    fn validate_downloaded_body(
+        &self,
+        _header: &SealedHeader<B::Header>,
+        _body: &mut B::Body,
+    ) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
     /// Returns `true` if the given consensus error is transient and may resolve on its own.
     ///
     /// On fast chains, clock skew between nodes can cause a valid block's timestamp to
