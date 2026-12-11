@@ -14,9 +14,10 @@ use parking_lot::{Mutex, RwLock};
 use schnellru::{ByLength, LruMap};
 use std::{
     fmt, fs, io,
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime},
@@ -233,12 +234,40 @@ impl DiskFileBlobStore {
 
 impl BlobStore for DiskFileBlobStore {
     fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
-        self.inner.insert_one(tx, data.into_sidecar())
+        self.inner.insert_one(tx, data.into_sidecar(), false)
     }
 
     fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError> {
         for (tx, data) in txs {
-            self.inner.insert_one(tx, data.into_sidecar())?;
+            self.inner.insert_one(tx, data.into_sidecar(), false)?;
+        }
+        Ok(())
+    }
+
+    fn insert_all_durable(
+        &self,
+        txs: Vec<(B256, PooledBlobSidecar)>,
+    ) -> Result<(), BlobStoreError> {
+        if txs.is_empty() {
+            return Ok(())
+        }
+        for (tx, data) in txs {
+            self.inner.insert_one(tx, data.into_sidecar(), true)?;
+        }
+        // One directory sync publishes all renames in this batch, including names reused
+        // from earlier, unsynced pool inserts. A retry must perform this step again.
+        sync_blob_directory(&self.inner.blob_dir)?;
+        if !self.inner.parent_synced.load(Ordering::Acquire) {
+            // The blobstore directory itself may be new under the chain data directory.
+            let path = self
+                .inner
+                .blob_dir
+                .canonicalize()
+                .map_err(|err| DiskFileBlobStoreError::Open(self.inner.blob_dir.clone(), err))?;
+            if let Some(parent) = path.parent() {
+                sync_blob_directory(parent)?;
+            }
+            self.inner.parent_synced.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -490,7 +519,14 @@ impl BlobStore for DiskFileBlobStore {
     }
 }
 
+fn sync_blob_directory(path: &Path) -> Result<(), DiskFileBlobStoreError> {
+    fs::File::open(path)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| DiskFileBlobStoreError::SyncDirectory(path.to_owned(), err))
+}
+
 struct DiskFileBlobStoreInner {
+    parent_synced: AtomicBool,
     blob_dir: PathBuf,
     blob_cache: Mutex<LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, ByLength>>,
     size_tracker: BlobStoreSize,
@@ -509,6 +545,7 @@ impl DiskFileBlobStoreInner {
     fn new(blob_dir: PathBuf, max_length: u32) -> Self {
         Self {
             blob_dir,
+            parent_synced: Default::default(),
             blob_cache: Mutex::new(LruMap::new(ByLength::new(max_length))),
             size_tracker: Default::default(),
             file_lock: Default::default(),
@@ -532,13 +569,14 @@ impl DiskFileBlobStoreInner {
         &self,
         tx: B256,
         data: BlobTransactionSidecarVariant,
+        durable: bool,
     ) -> Result<(), BlobStoreError> {
         let mut buf = Vec::with_capacity(data.rlp_encoded_fields_length());
         data.rlp_encode_fields(&mut buf);
 
         // Serialize file and cache publication, including sidecar version replacements.
         let _lock = self.file_lock.write();
-        self.write_one_encoded(tx, &buf)?;
+        self.write_one_encoded(tx, &buf, durable)?;
         self.txs_to_delete.write().remove(&tx);
 
         {
@@ -740,7 +778,12 @@ impl DiskFileBlobStoreInner {
 
     /// Writes the blob data for the given transaction hash to the disk.
     #[inline]
-    fn write_one_encoded(&self, tx: B256, data: &[u8]) -> Result<(), DiskFileBlobStoreError> {
+    fn write_one_encoded(
+        &self,
+        tx: B256,
+        data: &[u8],
+        durable: bool,
+    ) -> Result<(), DiskFileBlobStoreError> {
         trace!(target:"txpool::blob", "[{:?}] writing blob file", tx);
         let path = self.blob_disk_file(tx);
         let previous_size = match fs::metadata(&path) {
@@ -749,7 +792,14 @@ impl DiskFileBlobStoreInner {
                 return fs::File::options()
                     .write(true)
                     .open(&path)
-                    .and_then(|file| file.set_modified(SystemTime::now()))
+                    .and_then(|file| {
+                        file.set_modified(SystemTime::now())?;
+                        // An earlier pool insert can still be in the kernel's page cache.
+                        if durable {
+                            file.sync_all()?;
+                        }
+                        Ok(())
+                    })
                     .map_err(|err| DiskFileBlobStoreError::WriteFile(tx, path, err))
             }
             Ok(meta) if meta.is_file() => Some(meta.len() as usize),
@@ -766,8 +816,15 @@ impl DiskFileBlobStoreInner {
 
         // Publish only complete files; failed writes must not look like successful inserts.
         let tmp_path = path.with_extension("tmp");
-        if let Err((operation, err)) = fs::write(&tmp_path, data)
-            .map_err(|err| ("write_temp", err))
+        if let Err((operation, err)) = fs::File::create(&tmp_path)
+            .map_err(|err| ("create_temp", err))
+            .and_then(|mut file| {
+                file.write_all(data).map_err(|err| ("write_temp", err))?;
+                if durable {
+                    file.sync_all().map_err(|err| ("sync_temp", err))?;
+                }
+                Ok(())
+            })
             .and_then(|_| fs::rename(&tmp_path, &path).map_err(|err| ("rename", err)))
         {
             tracing::warn!(
@@ -871,6 +928,9 @@ pub enum DiskFileBlobStoreError {
     #[error("failed to open blobstore at {0}: {1}")]
     /// Indicates a failure to open the blob store directory.
     Open(PathBuf, io::Error),
+    /// Failure while making blob directory entries durable.
+    #[error("failed to sync blob directory {0}: {1}")]
+    SyncDirectory(PathBuf, io::Error),
     /// Failure while reading a blob file.
     #[error("[{0}] failed to read blob file at {1}: {2}")]
     /// Indicates a failure while reading a blob file.
@@ -1129,6 +1189,51 @@ mod tests {
 
         let reopened = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
         assert_eq!(reopened.get(tx).unwrap().as_deref(), Some(&blob));
+    }
+
+    #[test]
+    fn durable_batch_reuses_pool_file_and_retries_partial_write() {
+        let (store, dir) = tmp_store();
+        let blobs = rng_blobs(2);
+        let batch = || blobs.iter().cloned().map(|(tx, blob)| (tx, blob.into())).collect();
+        store.insert(blobs[0].0, blobs[0].1.clone().into()).unwrap();
+        // A stale temp directory blocks the second rename path; the first file is reusable.
+        let tmp = store.inner.blob_disk_file(blobs[1].0).with_extension("tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(store.insert_all_durable(batch()).is_err());
+        assert!(!store.is_cached(&blobs[1].0));
+        fs::remove_dir(tmp).unwrap();
+        store.insert_all_durable(batch()).unwrap();
+        assert_eq!(store.blobs_len(), 2);
+        let reopened = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
+        for (tx, blob) in blobs {
+            assert_eq!(reopened.get(tx).unwrap().as_deref(), Some(&blob));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_batch_propagates_directory_sync_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (store, dir) = tmp_store();
+        let (tx, blob) = rng_blobs(1).pop().unwrap();
+        let permissions = fs::metadata(dir.path()).unwrap().permissions();
+        // Allow file creation and rename, but deny opening the directory for fsync.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open_directory = fs::File::open(dir.path()).is_ok();
+        let result = store.insert_all_durable(vec![(tx, blob.clone().into())]);
+        fs::set_permissions(dir.path(), permissions).unwrap();
+        if can_open_directory {
+            // A privileged test process can bypass the permission restriction.
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(BlobStoreError::Other(err))
+                if matches!(err.downcast_ref::<DiskFileBlobStoreError>(),
+                    Some(DiskFileBlobStoreError::SyncDirectory(_, _)))));
+        }
+        assert!(store.inner.blob_disk_file(tx).exists());
+        store.insert_all_durable(vec![(tx, blob.into())]).unwrap();
     }
 
     #[test]
