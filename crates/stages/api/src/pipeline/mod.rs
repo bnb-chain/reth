@@ -1301,16 +1301,17 @@ mod tests {
         let internal_execution = reth_errors::BlockExecutionError::msg("state unavailable");
         for (error, bad_block) in [
             (
-                block_error(BlockErrorKind::Validation(ConsensusError::TransactionSignerRecoveryError)),
+                block_error(BlockErrorKind::Validation(
+                    ConsensusError::TransactionSignerRecoveryError,
+                )),
                 Some(block.clone()),
             ),
             (block_error(BlockErrorKind::Execution(invalid_execution.into())), Some(block.clone())),
             (block_error(BlockErrorKind::Execution(internal_execution)), None),
             (
-                block_error(BlockErrorKind::TransientValidation(ConsensusError::TimestampIsInFuture {
-                    timestamp: 11,
-                    present_timestamp: 10,
-                })),
+                block_error(BlockErrorKind::TransientValidation(
+                    ConsensusError::TimestampIsInFuture { timestamp: 11, present_timestamp: 10 },
+                )),
                 None,
             ),
             (
