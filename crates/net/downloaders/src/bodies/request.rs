@@ -185,11 +185,15 @@ where
 
                 let block = SealedBlock::from_sealed_parts(next_header, next_body);
 
-                if let Err(error) = self.consensus.validate_block_pre_execution(&block) {
+                let validation = self.consensus.validate_block_pre_execution(&block);
+                let (header, mut body) = block.split_sealed_header_body();
+                if let Err(error) = validation
+                    .and_then(|_| self.consensus.validate_downloaded_body(&header, &mut body))
+                {
                     // Body is invalid, put the header back and return an error
-                    let hash = block.hash();
-                    let number = block.number();
-                    self.pending_headers.push_front(block.into_sealed_header());
+                    let hash = header.hash();
+                    let number = header.number();
+                    self.pending_headers.push_front(header);
                     return Err(DownloadError::BodyValidation {
                         hash,
                         number,
@@ -197,7 +201,7 @@ where
                     })
                 }
 
-                self.buffer.push(BlockResponse::Full(block));
+                self.buffer.push(BlockResponse::Full(SealedBlock::from_sealed_parts(header, body)));
             }
         }
 
@@ -282,6 +286,40 @@ mod tests {
             headers.into_iter().map(BlockResponse::Empty).collect::<Vec<_>>()
         );
         assert_eq!(client.times_requested(), 0);
+    }
+
+    #[tokio::test]
+    async fn downloaded_body_failure_keeps_header_for_retry() {
+        let header = SealedHeader::seal_slow(alloy_consensus::Header {
+            transactions_root: B256::ZERO,
+            ..Default::default()
+        });
+        let body = reth_ethereum_primitives::BlockBody::default();
+        let client = Arc::new(
+            TestBodiesClient::default()
+                .with_first_response(vec![body.clone()])
+                .with_bodies(std::iter::once((header.hash(), body.clone())).collect()),
+        );
+        let consensus = Arc::new(TestConsensus::default());
+        consensus.set_fail_downloaded_body(true);
+        let mut request = BodiesRequestFuture::<Block, _>::new(
+            client.clone(),
+            consensus.clone(),
+            BodyDownloaderMetrics::default(),
+        )
+        .with_headers(vec![header.clone()]);
+
+        // The first response is ready immediately. The replacement request is still in flight.
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(request.buffer.is_empty());
+        assert_eq!(request.next_request(), Some(vec![header.hash()]));
+        assert_eq!(client.times_requested(), 2);
+        consensus.set_fail_downloaded_body(false);
+        assert_eq!(
+            request.await.unwrap(),
+            vec![BlockResponse::Full(SealedBlock::from_sealed_parts(header, body))]
+        );
+        assert_eq!(client.times_requested(), 2);
     }
 
     /// Check that the request future
