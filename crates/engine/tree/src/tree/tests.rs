@@ -3389,6 +3389,35 @@ fn test_canonicalizing_downloaded_sync_target_head_updates_finalized() {
     assert!(test_harness.tree.state.forkchoice_state_tracker.sync_target_state().is_none());
 }
 
+#[test]
+fn backfill_unwind_only_caches_confirmed_invalid_blocks() {
+    for confirmed_invalid in [false, true] {
+        let mut harness = TestHarness::new(MAINNET.clone());
+        let mut blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..4).collect();
+        let child = blocks.pop().unwrap().recovered_block().clone_sealed_block();
+        let target = blocks[1].recovered_block().num_hash();
+        let old_head = blocks[2].recovered_block().num_hash();
+        harness = harness.with_blocks(blocks);
+        harness.tree.state.tree_state.set_canonical_head(old_head);
+        let bad_block = confirmed_invalid
+            .then(|| Box::new(BlockWithParent { block: old_head, parent: target.hash }));
+
+        harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Unwind { target: target.number, bad_block })
+            .unwrap();
+
+        assert_eq!(harness.tree.state.tree_state.current_canonical_head, target);
+        assert_eq!(
+            harness.tree.state.invalid_headers.get(&old_head.hash).is_some(),
+            confirmed_invalid
+        );
+        let status = harness.tree.check_invalid_ancestor_with_head(old_head.hash, &child).unwrap();
+        assert_eq!(status.is_some_and(|status| status.is_invalid()), confirmed_invalid);
+        assert!(harness.tree.state.invalid_headers.get(&target.hash).is_none());
+    }
+}
+
 /// Tests that pipeline backfill reaching a syncing FCU with `head == finalized` applies the
 /// finalized block without waiting for another FCU.
 #[test]

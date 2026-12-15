@@ -285,7 +285,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
                 ControlFlow::Continue { block_number } => self.progress.update(block_number),
                 ControlFlow::Unwind { target, bad_block } => {
-                    self.unwind(target, Some(bad_block.block.number))?;
+                    self.unwind(target, bad_block.as_ref().map(|block| block.block.number))?;
                     return Ok(ControlFlow::Unwind { target, bad_block })
                 }
             }
@@ -625,15 +625,17 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 .max(self.provider_factory.static_file_provider().genesis_block_number());
 
             self.last_detached_head_unwind_target = self.provider_factory.block_hash(unwind_to)?;
-            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: local_head }))
+            Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: None }))
         } else if let StageError::Block { block, error } = err {
+            let invalid = error.is_invalid_block();
             match error {
-                BlockErrorKind::Validation(validation_error) => {
+                BlockErrorKind::Validation(validation_error) |
+                BlockErrorKind::TransientValidation(validation_error) => {
                     error!(
                         target: "sync::pipeline",
                         stage = %stage_id,
-                        bad_block = %block.block.number,
-                        bad_block_hash = %block.block.hash,
+                        block_number = %block.block.number,
+                        block_hash = %block.block.hash,
                         "Stage encountered a validation error: {validation_error}"
                     );
 
@@ -657,8 +659,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     error!(
                         target: "sync::pipeline",
                         stage = %stage_id,
-                        bad_block = %block.block.number,
-                        bad_block_hash = %block.block.hash,
+                        block_number = %block.block.number,
+                        block_hash = %block.block.hash,
                         "Stage encountered an execution error: {execution_error}"
                     );
                 }
@@ -668,20 +670,20 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             // otherwise, we restart the execution loop from the beginning.
             Ok(Some(ControlFlow::Unwind {
                 target: prev_checkpoint.unwrap_or_default().block_number,
-                bad_block: block,
+                bad_block: invalid.then_some(block),
             }))
         } else if let StageError::MissingStaticFileData { block, segment } = err {
             error!(
                 target: "sync::pipeline",
                 stage = %stage_id,
-                bad_block = %block.block.number,
+                block_number = %block.block.number,
                 segment = %segment,
                 "Stage is missing static file data."
             );
 
             Ok(Some(ControlFlow::Unwind {
                 target: block.block.number.saturating_sub(1),
-                bad_block: block,
+                bad_block: None,
             }))
         } else if err.is_fatal() {
             error!(target: "sync::pipeline", stage = %stage_id, "Stage encountered a fatal error: {err}");
@@ -1287,29 +1289,68 @@ mod tests {
     }
 
     #[test]
+    fn unwind_evidence_identifies_only_invalid_blocks() {
+        let factory = create_test_provider_factory();
+        let mut pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
+            .build(factory.clone(), StaticFileProducer::new(factory, PruneModes::default()));
+        let block =
+            Box::new(random_block_with_parent(&mut generators::rng(), 5, Default::default()));
+        let checkpoint = Some(StageCheckpoint::new(4));
+        let block_error = |error| StageError::Block { block: block.clone(), error };
+        let invalid_execution = reth_errors::BlockValidationError::MissingParentBeaconBlockRoot;
+        let internal_execution = reth_errors::BlockExecutionError::msg("state unavailable");
+        for (error, bad_block) in [
+            (
+                block_error(BlockErrorKind::Validation(ConsensusError::TransactionSignerRecoveryError)),
+                Some(block.clone()),
+            ),
+            (block_error(BlockErrorKind::Execution(invalid_execution.into())), Some(block.clone())),
+            (block_error(BlockErrorKind::Execution(internal_execution)), None),
+            (
+                block_error(BlockErrorKind::TransientValidation(ConsensusError::TimestampIsInFuture {
+                    timestamp: 11,
+                    present_timestamp: 10,
+                })),
+                None,
+            ),
+            (
+                StageError::MissingStaticFileData {
+                    block,
+                    segment: reth_static_file_types::StaticFileSegment::Headers,
+                },
+                None,
+            ),
+        ] {
+            let flow = pipeline.on_stage_error(StageId::Execution, checkpoint, error).unwrap();
+            assert_eq!(flow, Some(ControlFlow::Unwind { target: 4, bad_block }));
+        }
+    }
+
+    #[test]
     fn detached_head_unwinds_no_lower_than_genesis() {
         for genesis in [0, 5] {
             let factory = create_test_provider_factory_with_genesis_block_number(genesis);
             let mut pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
                 .build(factory.clone(), StaticFileProducer::new(factory, PruneModes::default()));
-            let block = |number| {
-                Box::new(BlockWithParent {
-                    parent: B256::ZERO,
-                    block: BlockNumHash::new(number, B256::repeat_byte(1)),
-                })
+            let local_head = BlockWithParent {
+                parent: B256::ZERO,
+                block: BlockNumHash::new(genesis + 1, B256::repeat_byte(1)),
+            };
+            let header = BlockWithParent {
+                parent: B256::repeat_byte(2),
+                block: BlockNumHash::new(genesis + 2, B256::repeat_byte(3)),
             };
             let error = StageError::DetachedHead {
-                local_head: block(genesis + 1),
-                header: block(genesis + 2),
-                error: Box::new(ConsensusError::BaseFeeMissing),
+                error: Box::new(ConsensusError::ParentHashMismatch(
+                    (header.parent, local_head.block.hash).into(),
+                )),
+                local_head: Box::new(local_head),
+                header: Box::new(header),
             };
 
             let flow = pipeline.on_stage_error(StageId::Headers, None, error).unwrap();
 
-            assert_eq!(
-                flow,
-                Some(ControlFlow::Unwind { target: genesis, bad_block: block(genesis + 1) })
-            );
+            assert_eq!(flow, Some(ControlFlow::Unwind { target: genesis, bad_block: None }));
         }
     }
 }

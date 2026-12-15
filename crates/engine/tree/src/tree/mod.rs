@@ -2008,9 +2008,10 @@ where
 
         // Pipeline unwound, memorize the invalid block and wait for CL for next sync target.
         let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
-            warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
-            // update the `invalid_headers` cache with the new invalid header
-            self.state.invalid_headers.insert(**bad_block);
+            if let Some(block) = bad_block {
+                warn!(target: "engine::tree", invalid_block=?block, "Bad block detected in unwind");
+                self.state.invalid_headers.insert(**block);
+            }
 
             // if this was an unwind then the target is the new height
             Some(*target)
