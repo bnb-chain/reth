@@ -832,6 +832,9 @@ where
     }
 
     /// Replays transactions and returns the number of logs committed by their execution.
+    ///
+    /// TODO: Remove this helper when the `evm2` replay path can use the executor's receipts
+    /// to compute the block-wide log index offset, as in paradigmxyz/reth#28592.
     fn replay_transactions_with_log_count<'a, DB, I, Txs>(
         &self,
         evm: &mut EvmFor<Self::Evm, DB, I>,
