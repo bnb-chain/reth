@@ -828,19 +828,32 @@ where
         I: InspectorFor<Self::Evm, DB>,
         Txs: IntoIterator<Item = Recovered<&'a ProviderTx<Self::Provider>>>,
     {
-        for (index, tx) in transactions.into_iter().enumerate() {
-            if index == target_tx_index {
-                // reached the target transaction
-                break
-            }
+        self.replay_transactions_with_log_count(evm, transactions, target_tx_index).map(|_| ())
+    }
+
+    /// Replays transactions and returns the number of logs committed by their execution.
+    fn replay_transactions_with_log_count<'a, DB, I, Txs>(
+        &self,
+        evm: &mut EvmFor<Self::Evm, DB, I>,
+        transactions: Txs,
+        target_tx_index: usize,
+    ) -> Result<usize, Self::Error>
+    where
+        DB: Database<Error = EvmDatabaseError<ProviderError>> + DatabaseCommit + core::fmt::Debug,
+        I: InspectorFor<Self::Evm, DB>,
+        Txs: IntoIterator<Item = Recovered<&'a ProviderTx<Self::Provider>>>,
+    {
+        let mut log_count = 0;
+        for tx in transactions.into_iter().take(target_tx_index) {
             if is_cancelled() {
                 return Err(EthApiError::InternalEthError.into())
             }
 
             let tx_env = self.evm_config().tx_env(tx);
-            evm.transact_commit(tx_env).map_err(Self::Error::from_evm_err)?;
+            let result = evm.transact_commit(tx_env).map_err(Self::Error::from_evm_err)?;
+            log_count += result.logs().len();
         }
-        Ok(())
+        Ok(log_count)
     }
 
     ///
