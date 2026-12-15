@@ -13,8 +13,8 @@ pub enum ControlFlow {
         /// This marks the highest block to which the stage should unwind to.
         /// For example, unwinding to block 10, should remove all data for blocks above 10 (>=11).
         target: BlockNumber,
-        /// The block that caused the unwind.
-        bad_block: Box<BlockWithParent>,
+        /// A block proven invalid, if the unwind was caused by a validation failure.
+        bad_block: Option<Box<BlockWithParent>>,
     },
     /// The pipeline made progress.
     Continue {

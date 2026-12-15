@@ -17,12 +17,20 @@ pub enum BlockErrorKind {
     /// The block encountered a validation error.
     #[error("validation error: {0}")]
     Validation(#[from] ConsensusError),
+    /// Consensus validation failed for a reason that can resolve on retry.
+    #[error("transient validation error: {0}")]
+    TransientValidation(ConsensusError),
     /// The block encountered an execution error.
     #[error("execution error: {0}")]
     Execution(#[from] BlockExecutionError),
 }
 
 impl BlockErrorKind {
+    /// Whether this error identifies the block as invalid for subsequent imports.
+    pub(crate) const fn is_invalid_block(&self) -> bool {
+        matches!(self, Self::Validation(_) | Self::Execution(BlockExecutionError::Validation(_)))
+    }
+
     /// Returns `true` if the error is a state root error.
     pub const fn is_state_root_error(&self) -> bool {
         matches!(self, Self::Validation(err) if err.is_state_root_error())

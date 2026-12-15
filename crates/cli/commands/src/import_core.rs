@@ -199,6 +199,9 @@ where
             match result {
                 Ok(ControlFlow::Unwind { target, bad_block }) => {
                     // An invalid block was encountered; stop at last valid block
+                    let Some(bad_block) = bad_block else {
+                        eyre::bail!("Import stopped after pipeline unwind to block {target}");
+                    };
                     let bad = bad_block.block.number;
                     warn!(
                         target: "reth::import",
