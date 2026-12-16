@@ -37,8 +37,8 @@ pub enum SecretKeyError {
 }
 
 /// Attempts to load a [`SecretKey`] from a specified path. If no file exists there, then it
-/// generates a secret key and stores it in the provided path. I/O errors might occur during write
-/// operations in the form of a [`SecretKeyError`]
+/// generates a secret key and stores it in the provided path. On Unix, new keys are
+/// created with owner-only permissions. Existing files retain their permissions.
 pub fn get_secret_key(secret_key_path: &Path) -> Result<SecretKey, SecretKeyError> {
     let exists = secret_key_path.try_exists();
 
@@ -55,6 +55,21 @@ pub fn get_secret_key(secret_key_path: &Path) -> Result<SecretKey, SecretKeyErro
 
             let secret = rng_secret_key();
             let hex = alloy_primitives::hex::encode(secret.as_ref());
+            #[cfg(unix)]
+            {
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+                // Set permissions at creation and never truncate a concurrently created key.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(secret_key_path)
+                    .map_err(|err| FsPathError::create_file(err, secret_key_path))?
+                    .write_all(hex.as_bytes())
+                    .map_err(|err| FsPathError::write(err, secret_key_path))?;
+            }
+            #[cfg(not(unix))]
             fs::write(secret_key_path, hex)?;
             Ok(secret)
         }
@@ -83,6 +98,26 @@ pub fn parse_secret_key_from_hex(hex_str: &str) -> Result<SecretKey, SecretKeyEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn new_key_is_private_and_existing_key_is_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path =
+            std::env::temp_dir().join(format!("discovery-secret-{}", rand::random::<u128>()));
+        let key = get_secret_key(&path).unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let created_mode = mode();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let loaded = get_secret_key(&path).unwrap();
+        let existing_mode = mode();
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(created_mode, 0o600);
+        assert_eq!(existing_mode, 0o640);
+        assert_eq!(loaded, key);
+    }
 
     #[test]
     fn test_parse_secret_key_from_hex_without_prefix() {
