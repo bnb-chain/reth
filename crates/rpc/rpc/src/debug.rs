@@ -1,5 +1,5 @@
 use self::prestate::PrestateInspector;
-use alloy_consensus::{transaction::TxHashRef, BlockHeader};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_evm::{env::BlockEnvironment, Evm};
 use alloy_genesis::ChainConfig;
@@ -11,8 +11,9 @@ use alloy_rpc_types_eth::{
     state::EvmOverrides, Account, AccountInfo, BlockError, Bundle, Index, StateContext,
 };
 use alloy_rpc_types_trace::geth::{
-    ChainBlockTraceResult, GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
-    TraceResult,
+    erc7562::Erc7562Frame, CallFrame, CallLogFrame, ChainBlockTraceResult,
+    GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingCallOptions,
+    GethDebugTracingOptions, GethTrace, TraceResult,
 };
 use async_trait::async_trait;
 use futures::Stream;
@@ -54,10 +55,7 @@ use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit};
 use tokio_stream::StreamExt;
 #[cfg(feature = "js-tracer")]
-use {
-    alloy_rpc_types_trace::geth::GethDebugTracerType,
-    revm_inspectors::tracing::js::JsInspectorInterrupt, std::time::Duration,
-};
+use {revm_inspectors::tracing::js::JsInspectorInterrupt, std::time::Duration};
 
 mod prestate;
 
@@ -158,6 +156,7 @@ where
                     evm_env,
                     (inspector, prestate),
                 );
+                let mut log_offset = 0;
                 while let Some((index, tx)) = transactions.next() {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
@@ -186,11 +185,13 @@ where
                     prestate
                         .apply(&mut result, &native, db, &tx_env, block_env.beneficiary())
                         .map_err(Eth::Error::from_eth_err)?;
+                    offset_trace_log_indices(&mut result, log_offset)?;
                     results.push(TraceResult::Success { result, tx_hash: Some(*tx.tx_hash()) });
                     if transactions.peek().is_some() {
                         inspector.fuse().map_err(Eth::Error::from_eth_err)?;
                         // need to apply the state changes of this transaction before executing the
                         // next transaction
+                        log_offset += res.result.logs().len() as u64;
                         db.commit(res.state)
                     }
                 }
@@ -244,6 +245,7 @@ where
                     (inspector, prestate),
                 );
 
+                let mut log_offset = 0;
                 while let Some((index, tx)) = transactions.next() {
                     let tx_hash = *tx.tx_hash();
                     let tx_env = eth_api.evm_config().tx_env(tx);
@@ -273,6 +275,7 @@ where
                             &res,
                             db,
                         )
+                        .map_err(EthApiError::from)
                         .and_then(|mut result| {
                             prestate.apply(
                                 &mut result,
@@ -281,6 +284,7 @@ where
                                 &tx_env,
                                 block_env.beneficiary(),
                             )?;
+                            offset_trace_log_indices(&mut result, log_offset)?;
                             Ok(result)
                         }) {
                         Ok(result) => result,
@@ -302,6 +306,7 @@ where
                             }));
                             break
                         }
+                        log_offset += res.result.logs().len() as u64;
                         db.commit(res.state);
                     }
                 }
@@ -373,26 +378,47 @@ where
         tx_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<GethTrace, Eth::Error> {
-        let (transaction, block, bal) =
+        let (transaction, block, mut bal) =
             match self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await? {
                 None => return Err(EthApiError::TracingTransactionNotFound.into()),
                 Some(res) => res,
             };
+
+        let (tx, tx_info) = transaction.split();
+        // transaction_and_block_and_maybe_bal only returns mined transactions.
+        let index = tx_info.index.ok_or(EthApiError::TracingTransactionNotFound)? as usize;
+        let needs_log_index = index > 0 &&
+            matches!(
+                opts.tracer,
+                Some(GethDebugTracerType::BuiltInTracer(
+                    GethDebugBuiltInTracerType::CallTracer |
+                        GethDebugBuiltInTracerType::Erc7562Tracer |
+                        GethDebugBuiltInTracerType::MuxTracer
+                ))
+            );
+
+        // A BAL skips replay, so use the receipt logs or replay when receipts are pruned.
+        let mut log_offset = 0;
+        if needs_log_index && bal.is_some() {
+            if let Some(receipts) = self
+                .eth_api()
+                .cache()
+                .get_receipts(block.hash())
+                .await
+                .map_err(Eth::Error::from_eth_err)?
+                .filter(|receipts| receipts.len() == block.body().transactions().len())
+            {
+                log_offset = receipts.iter().take(index).map(|receipt| receipt.logs().len()).sum();
+            } else {
+                bal = None;
+            }
+        }
 
         let interrupt = JsTraceInterrupt::new(&opts)?;
         let tracer_interrupt = interrupt.clone();
         let trace = self.eth_api().spawn_with_state_at_block(
             block.parent_hash(),
             move |eth_api, mut db| {
-                // configure env for the target transaction
-                let (tx, tx_info) = transaction.split();
-
-                // index should always be available because `transaction_and_block` only
-                // returns transactions included in a block
-                let index =
-                    tx_info.index.expect("transaction_and_block only returns block transactions")
-                        as usize;
-
                 let mut opts = opts;
                 let mut prestate = PrestateInspector::new(&mut opts)?;
                 let mut inspector = tracer_interrupt
@@ -400,7 +426,12 @@ where
                 let tx_env = eth_api.evm_config().tx_env(&tx);
                 // Replay must remain outside the native capture: only the target transaction's
                 // observations belong in its prestate, even when earlier transactions use CAS20.
-                eth_api.replay_block_until(&mut db, &block, index, bal.as_deref())?;
+                let log_offset = if needs_log_index && bal.is_none() {
+                    eth_api.replay_block_with_log_count(&mut db, &block, index)?
+                } else {
+                    eth_api.replay_block_until(&mut db, &block, index, bal.as_deref())?;
+                    log_offset
+                };
                 let evm_env = eth_api.evm_env_for_header(block.sealed_block().sealed_header())?;
                 let (res, native) = native_reads::capture(prestate.is_active(), || {
                     eth_api.inspect(
@@ -429,6 +460,7 @@ where
                 prestate
                     .apply(&mut trace, &native, &db, &tx_env, evm_env.block_env.beneficiary())
                     .map_err(Eth::Error::from_eth_err)?;
+                offset_trace_log_indices(&mut trace, log_offset as u64)?;
                 Ok(trace)
             },
         );
@@ -1722,6 +1754,47 @@ impl JsTraceInterrupt {
             trace.await
         }
     }
+}
+
+// revm-inspectors 0.44 cannot seed its transaction-local log counter.
+fn offset_trace_log_indices(trace: &mut GethTrace, offset: u64) -> Result<(), EthApiError> {
+    if offset == 0 {
+        return Ok(());
+    }
+    match trace {
+        GethTrace::CallTracer(frame) => offset_call_logs(frame, offset, |frame: &mut CallFrame| {
+            (&mut frame.logs, &mut frame.calls)
+        }),
+        GethTrace::Erc7562Tracer(frame) => {
+            offset_call_logs(frame, offset, |frame: &mut Erc7562Frame| {
+                (&mut frame.logs, &mut frame.calls)
+            })
+        }
+        GethTrace::MuxTracer(frame) => {
+            for trace in frame.0.values_mut() {
+                offset_trace_log_indices(trace, offset)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn offset_call_logs<T>(
+    frame: &mut T,
+    offset: u64,
+    parts: impl Fn(&mut T) -> (&mut Vec<CallLogFrame>, &mut Vec<T>) + Copy,
+) -> Result<(), EthApiError> {
+    let (logs, calls) = parts(frame);
+    for log in logs {
+        if let Some(index) = &mut log.index {
+            *index = index.checked_add(offset).ok_or(EthApiError::InternalEthError)?;
+        }
+    }
+    for call in calls {
+        offset_call_logs(call, offset, parts)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

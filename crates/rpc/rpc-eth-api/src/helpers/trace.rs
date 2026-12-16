@@ -170,6 +170,23 @@ where
         )
     }
 
+    /// Replays the transactions before the target index and returns their committed log count.
+    fn replay_block_with_log_count(
+        &self,
+        db: &mut StateCacheDb,
+        block: &RecoveredBlock<BlockTy<Self::Primitives>>,
+        target_tx_index: usize,
+    ) -> Result<usize, Self::Error> {
+        self.apply_pre_execution_changes(block, db)?;
+        let evm_env = self.evm_env_for_header(block.sealed_block().sealed_header())?;
+        let mut evm = self.evm_config().evm_with_env(db, evm_env);
+        self.replay_transactions_with_log_count(
+            &mut evm,
+            block.transactions_recovered(),
+            target_tx_index,
+        )
+    }
+
     /// Executes the target transaction with the configured inspector on the state right before
     /// the transaction.
     ///
