@@ -17,10 +17,10 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{
     error::EthRpcErrorCode,
     state::{AccountOverride, StateOverride},
-    AccessListResult, TransactionRequest,
+    AccessListResult, TransactionReceipt, TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::{
-    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethTrace,
+    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethTrace, TraceResult,
 };
 use jsonrpsee::core::client::{ClientT, Subscription, SubscriptionClientT};
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -313,6 +313,96 @@ async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
     let terminal = subscription.next().await.unwrap()?;
     assert_eq!(terminal.block, U256::from(3));
     assert!(terminal.traces.is_empty());
+    subscription.unsubscribe().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_node_config_modifier(|mut config| {
+            config.rpc.rpc_state_cache.cache_computed_bals = true;
+            config
+        })
+        .with_rpc_modifier(|rpc| rpc.with_ws().with_ws_api(RpcModuleSelection::All))
+        .build_single()
+        .await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // Two logs in the first transaction distinguish the next log index from the transaction index.
+    let emit_logs = |code| {
+        TransactionRequest::default()
+            .with_deploy_code(Bytes::from_static(code))
+            .with_gas_limit(100_000)
+    };
+    let first =
+        provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xa0, 0x00])).await?;
+    let second = provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x00])).await?;
+    node.advance_block().await?;
+    let first = first.successful_receipt().await?;
+    let second = second.successful_receipt().await?;
+    assert_eq!(first.block_hash, second.block_hash);
+    let receipt_indices = |receipt: &TransactionReceipt| {
+        receipt.inner.logs().iter().map(|log| log.log_index.unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(receipt_indices(&first), [0, 1]);
+    assert_eq!(receipt_indices(&second), [2]);
+    let trace_indices = |trace: &GethTrace| {
+        let GethTrace::CallTracer(frame) = trace else { panic!("expected call trace") };
+        frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>()
+    };
+
+    let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let block_hash = second.block_hash.unwrap();
+    let cache = node.rpc.inner.eth_api().cache();
+    for use_bal in [false, true] {
+        if use_bal {
+            assert!(provider.get_block_access_list(block_hash.into()).await?.is_some());
+        }
+        assert_eq!(
+            cache.get_recovered_block_and_maybe_bal(block_hash).await?.unwrap().1.is_some(),
+            use_bal
+        );
+        for receipt in [&first, &second] {
+            let trace =
+                provider.debug_trace_transaction(receipt.transaction_hash, opts.clone()).await?;
+            assert_eq!(trace_indices(&trace), receipt_indices(receipt), "BAL: {use_bal}");
+        }
+    }
+
+    let block_number = second.block_number.unwrap();
+    let traces = provider
+        .debug_trace_block_by_number(BlockNumberOrTag::Number(block_number), opts.clone())
+        .await?;
+    assert_eq!(traces.len(), 2);
+    for (trace, receipt) in traces.iter().zip([first, second]) {
+        let TraceResult::Success { result, .. } = trace else {
+            panic!("expected successful trace")
+        };
+        assert_eq!(trace_indices(result), receipt_indices(&receipt));
+    }
+
+    let client = node.inner.rpc_server_handle().ws_client().await.unwrap();
+    let mut subscription: Subscription<ChainBlockTraceResult> = client
+        .subscribe(
+            "debug_subscribe",
+            jsonrpsee::rpc_params![
+                "traceChain",
+                BlockNumberOrTag::Number(block_number - 1),
+                BlockNumberOrTag::Number(block_number),
+                opts
+            ],
+            "debug_unsubscribe",
+        )
+        .await?;
+    let traced = tokio::time::timeout(std::time::Duration::from_secs(10), subscription.next())
+        .await?
+        .expect("traceChain should emit the requested block")?;
+    assert_eq!(traced.block, U256::from(block_number));
+    assert_eq!(traced.traces, traces.into_iter().map(Some).collect::<Vec<_>>());
     subscription.unsubscribe().await?;
 
     Ok(())
