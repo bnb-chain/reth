@@ -48,7 +48,7 @@ use crate::{
     transactions::config::{StrictEthAnnouncementFilter, TransactionPropagationKind},
     NetworkHandle, TxTypesCounter,
 };
-use alloy_eips::eip2718::Typed2718;
+use alloy_eips::eip2718::{Encodable2718, Typed2718};
 use alloy_primitives::{
     bytes::BufMut,
     map::{hash_map::Entry, B256Map, B256Set, FbBuildHasher, HashMap, HashSet},
@@ -80,6 +80,7 @@ use reth_primitives_traits::{InMemorySize, SignedTransaction};
 use reth_tokio_util::EventStream;
 use reth_transaction_pool::{
     error::{PoolError, PoolResult},
+    metrics::TxPoolValidationMetrics,
     AddedTransactionOutcome, GetPooledTransactionLimit, PoolTransaction, PropagateKind,
     PropagatedTransactions, TransactionPool, ValidPoolTransaction,
 };
@@ -383,6 +384,8 @@ pub struct TransactionsManager<Pool, N: NetworkPrimitives = EthNetworkPrimitives
     policies: NetworkPolicies<N>,
     /// `TransactionsManager` metrics
     metrics: TransactionsManagerMetrics,
+    /// Shares the pool's rejection counter for checks performed before import.
+    validation_metrics: TxPoolValidationMetrics,
     /// `AnnouncedTxTypes` metrics
     announced_tx_types_metrics: AnnouncedTxTypesMetrics,
 }
@@ -457,6 +460,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             config: transactions_manager_config,
             policies,
             metrics,
+            validation_metrics: TxPoolValidationMetrics::default(),
             announced_tx_types_metrics: AnnouncedTxTypesMetrics::default(),
         }
     }
@@ -583,19 +587,20 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             return
         }
 
-        // if we're _currently_ syncing, we ignore a bad transaction
-        if !err.is_bad_transaction() || self.network.is_syncing() {
+        if err.is_bad_transaction() {
+            self.record_bad_transaction(err.hash, peers.into_iter().flatten());
+        }
+    }
+
+    /// Apply the same sync exemption and reputation policy before and after pool admission.
+    fn record_bad_transaction(&mut self, hash: TxHash, peers: impl IntoIterator<Item = PeerId>) {
+        if self.network.is_syncing() || !self.bad_imports.insert(hash) {
             return
         }
-        // otherwise we penalize the peer that sent the bad transaction, with the assumption that
-        // the peer should have known that this transaction is bad (e.g. violating consensus rules)
-        if let Some(peers) = peers {
-            for peer_id in peers {
-                self.report_peer_bad_transactions(peer_id);
-            }
-        }
         self.metrics.bad_imports.increment(1);
-        self.bad_imports.insert(err.hash);
+        for peer_id in peers {
+            self.report_peer_bad_transactions(peer_id);
+        }
     }
 
     fn on_request_error(&self, peer_id: PeerId, req_err: RequestError) {
@@ -1467,6 +1472,17 @@ where
                 .occurrences_transactions_already_in_pool
                 .increment(already_known_txns_count as u64);
         }
+
+        // Blob sidecars count towards the wire size but have separate pool validation rules.
+        let limit = self.pool.max_tx_input_bytes();
+        transactions.retain(|tx| {
+            if tx.is_eip4844() || tx.encode_2718_len() <= limit {
+                return true
+            }
+            self.validation_metrics.rejected_oversized_data.increment(1);
+            self.record_bad_transaction(*tx.tx_hash(), [peer_id]);
+            false
+        });
 
         let txs_len = transactions.len();
 
@@ -2397,17 +2413,20 @@ mod tests {
         NetworkConfigBuilder, NetworkManager,
     };
     use alloy_consensus::{Transaction as _, TxEip1559, TxLegacy};
-    use alloy_eips::{eip2718::Encodable2718, eip4844::BlobTransactionValidationError};
+    use alloy_eips::eip4844::{BlobTransactionSidecar, BlobTransactionValidationError};
     use alloy_primitives::{address, hex, Signature, TxKind, B256, U256};
     use alloy_rlp::Decodable;
     use futures::FutureExt;
+    use metrics::Counter;
     use reth_chainspec::MIN_TRANSACTION_GAS;
     use reth_ethereum_primitives::{PooledTransactionVariant, Transaction, TransactionSigned};
+    use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::{NetworkInfo, PeerKind};
     use reth_network_p2p::{
         error::{RequestError, RequestResult},
         sync::{NetworkSyncUpdater, SyncState},
     };
+    use reth_provider::test_utils::MockEthProvider;
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
@@ -2418,6 +2437,7 @@ mod tests {
             testing_pool, MockTransaction, MockTransactionFactory, OkValidator, TestPool,
             TransactionGenerator,
         },
+        validate::{EthTransactionValidatorBuilder, DEFAULT_MAX_TX_INPUT_BYTES},
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, ValidPoolTransaction,
     };
     use secp256k1::SecretKey;
@@ -2425,6 +2445,7 @@ mod tests {
         future::poll_fn,
         net::{IpAddr, Ipv4Addr, SocketAddr},
         str::FromStr,
+        sync::atomic::AtomicU64,
         time::Instant,
     };
     use tracing::error;
@@ -2505,6 +2526,19 @@ mod tests {
         TransactionsManager<EthTestPool, EthNetworkPrimitives>,
         NetworkManager<EthNetworkPrimitives>,
     ) {
+        let pool = Pool::new(
+            OkValidator::default().set_propagate_transactions(propagate),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+
+        new_eth_tx_manager_with_pool(pool).await
+    }
+
+    async fn new_eth_tx_manager_with_pool<P: TransactionPool>(
+        pool: P,
+    ) -> (TransactionsManager<P, EthNetworkPrimitives>, NetworkManager<EthNetworkPrimitives>) {
         let secret_key = SecretKey::new(&mut rand_08::thread_rng());
         let client = NoopProvider::default();
 
@@ -2513,19 +2547,12 @@ mod tests {
             .disable_discovery()
             .build(client);
 
-        let pool = Pool::new(
-            OkValidator::default().set_propagate_transactions(propagate),
-            CoinbaseTipOrdering::default(),
-            InMemoryBlobStore::default(),
-            Default::default(),
-        );
-
         let transactions_manager_config = config.transactions_manager_config.clone();
         let (_network_handle, network, transactions, _) = NetworkManager::new(config)
             .await
             .unwrap()
             .into_builder()
-            .transactions(pool.clone(), transactions_manager_config)
+            .transactions(pool, transactions_manager_config)
             .split_with_handle();
 
         (transactions, network)
@@ -2901,6 +2928,113 @@ mod tests {
             tx_manager.transaction_fetcher.candidate_peers(&hash_shared),
             vec![fallback_peer]
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_broadcast_skips_recovery_and_keeps_the_transaction_at_the_limit() {
+        let mut generator = TransactionGenerator::new(rand::rng());
+        let at_limit = generator.transaction().input(vec![0; 1024]).into_eip1559();
+        let limit = at_limit.encode_2718_len();
+        let oversized = generator.transaction().input(vec![0; limit]).into_legacy();
+        let at_limit_hash = *at_limit.tx_hash();
+        let oversized_hash = *oversized.tx_hash();
+        let store = InMemoryBlobStore::default();
+        let validator = EthTransactionValidatorBuilder::new(
+            MockEthProvider::default().with_genesis_block(),
+            EthEvmConfig::mainnet(),
+        )
+        .with_max_tx_input_bytes(limit)
+        .build::<EthPooledTransaction, _>(store.clone());
+        let pool = Pool::new(validator, CoinbaseTipOrdering::default(), store, Default::default());
+        let (mut manager, _network) = new_eth_tx_manager_with_pool(pool).await;
+        manager.network.update_sync_state(SyncState::Idle);
+        let peer_id = PeerId::random();
+        let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth68);
+        manager.peers.insert(peer_id, peer);
+        let cache = SenderRecoveryCache::default();
+        manager.sender_recovery_cache = Some(cache.clone());
+        let reports = Arc::new(AtomicU64::default());
+        manager.metrics.reported_bad_transactions = Counter::from_arc(reports.clone());
+
+        manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
+            peer_id,
+            msg: Transactions(vec![oversized.clone(), at_limit, oversized]),
+        });
+
+        assert!(cache.get(&at_limit_hash).is_some());
+        assert!(manager.transactions_by_peers.contains_key(&at_limit_hash));
+        assert_eq!(cache.get(&oversized_hash), None);
+        assert!(!manager.transactions_by_peers.contains_key(&oversized_hash));
+        assert!(manager.bad_imports.contains(&oversized_hash));
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_response_skips_recovery_and_respects_sync_state() {
+        let (mut manager, _network) = new_eth_tx_manager().await;
+        manager.network.update_sync_state(SyncState::Idle);
+        let reports = Arc::new(AtomicU64::default());
+        let rejections = Arc::new(AtomicU64::default());
+        manager.metrics.reported_bad_transactions = Counter::from_arc(reports.clone());
+        manager.validation_metrics.rejected_oversized_data = Counter::from_arc(rejections.clone());
+        let cache = SenderRecoveryCache::default();
+        manager.sender_recovery_cache = Some(cache.clone());
+        let tx = TransactionGenerator::new(rand::rng())
+            .transaction()
+            .input(vec![0; DEFAULT_MAX_TX_INPUT_BYTES])
+            .into_eip1559();
+        let hash = *tx.tx_hash();
+        let peer_id = PeerId::random();
+        let response = || FetchEvent::TransactionsFetched {
+            peer_id,
+            transactions: PooledTransactions(vec![tx.clone().try_into().unwrap()]),
+            version: EthVersion::Eth68,
+            client_version: Arc::from(""),
+            report_peer: false,
+        };
+
+        // Pipeline sync ignores the whole response. Live sync filters it without penalizing peers.
+        manager.network.update_sync_state(SyncState::Syncing);
+        manager.on_fetch_event(response());
+        assert_eq!(rejections.load(Ordering::Relaxed), 0);
+        assert_eq!(reports.load(Ordering::Relaxed), 0);
+        manager.network.update_sync_state(SyncState::Idle);
+        manager.network.update_sync_state(SyncState::Syncing);
+        manager.on_fetch_event(response());
+        assert_eq!(rejections.load(Ordering::Relaxed), 1);
+        assert_eq!(reports.load(Ordering::Relaxed), 0);
+        assert!(!manager.bad_imports.contains(&hash));
+        manager.network.update_sync_state(SyncState::Idle);
+        manager.on_fetch_event(response());
+        assert_eq!(rejections.load(Ordering::Relaxed), 2);
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
+        assert!(manager.bad_imports.contains(&hash));
+        assert_eq!(cache.get(&hash), None);
+        assert!(manager.pool_imports.is_empty());
+        assert!(manager.transactions_by_peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_blob_sidecar_still_reaches_pool_validation() {
+        let (mut manager, _network) = new_eth_tx_manager().await;
+        manager.network.update_sync_state(SyncState::Idle);
+        let sidecar =
+            BlobTransactionSidecar { blobs: vec![Default::default()], ..Default::default() };
+        let tx: PooledTransactionVariant = TransactionGenerator::new(rand::rng())
+            .gen_eip4844()
+            .try_into_pooled_eip4844(sidecar.into())
+            .unwrap();
+        assert!(tx.encode_2718_len() > DEFAULT_MAX_TX_INPUT_BYTES);
+        let hash = *tx.tx_hash();
+        manager.on_fetch_event(FetchEvent::TransactionsFetched {
+            peer_id: PeerId::random(),
+            transactions: PooledTransactions(vec![tx]),
+            version: EthVersion::Eth68,
+            client_version: Arc::from(""),
+            report_peer: false,
+        });
+        assert!(!manager.bad_imports.contains(&hash));
+        assert!(manager.transactions_by_peers.contains_key(&hash));
     }
 
     #[tokio::test(flavor = "multi_thread")]

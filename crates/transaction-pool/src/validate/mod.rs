@@ -238,6 +238,13 @@ pub trait TransactionValidator: Debug + Send + Sync {
     ///
     /// This can be used to update fork specific values (timestamp).
     fn on_new_head_block(&self, _new_tip_block: &SealedBlock<Self::Block>) {}
+
+    /// Returns the configured transaction size limit in bytes. The network checks the full
+    /// EIP-2718 length of non-blob transactions before sender recovery. Wrappers must forward
+    /// this method to preserve limits other than the default 128 KiB.
+    fn max_tx_input_bytes(&self) -> usize {
+        DEFAULT_MAX_TX_INPUT_BYTES
+    }
 }
 
 impl<A, B> TransactionValidator for Either<A, B>
@@ -285,6 +292,13 @@ where
         match self {
             Self::Left(v) => v.on_new_head_block(new_tip_block),
             Self::Right(v) => v.on_new_head_block(new_tip_block),
+        }
+    }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        match self {
+            Self::Left(v) => v.max_tx_input_bytes(),
+            Self::Right(v) => v.max_tx_input_bytes(),
         }
     }
 }

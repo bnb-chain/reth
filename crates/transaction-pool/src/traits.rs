@@ -57,7 +57,10 @@ use crate::{
         state::SubPool, BestTransactionFilter, NewTransactionEvent, TransactionEvents,
         TransactionListenerKind,
     },
-    validate::{TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction},
+    validate::{
+        TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction,
+        DEFAULT_MAX_TX_INPUT_BYTES,
+    },
     AddedTransactionOutcome, AllTransactionsEvents, PriceBumpConfig,
 };
 use alloy_consensus::{error::ValueError, transaction::TxHashRef, BlockHeader, Signed, Typed2718};
@@ -769,6 +772,12 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Returns the blob store used by the pool.
     fn blob_store(&self) -> Box<dyn BlobStore>;
+
+    /// Maximum encoded size of a non-blob transaction for network admission.
+    /// See [`TransactionValidator::max_tx_input_bytes`].
+    fn max_tx_input_bytes(&self) -> usize {
+        DEFAULT_MAX_TX_INPUT_BYTES
+    }
 }
 
 /// Extension for [`TransactionPool`] trait that allows to set the current block info.
