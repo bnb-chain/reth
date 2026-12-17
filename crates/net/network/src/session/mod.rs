@@ -1364,7 +1364,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         let (protocol_start, protocol_ready) = watch::channel(false);
 
         // Register bounded inbound queues and frame limits before reading early satellite frames.
-        // The application callbacks stay dormant until the eth Status handshake succeeds.
+        // Only the optional handshake frame can be sent before eth Status succeeds.
         for handler in extra_handlers.into_iter() {
             let protocol = handler.protocol();
             let limits = handler.inbound_limits();
@@ -1374,7 +1374,8 @@ async fn authenticate_stream<N: NetworkPrimitives>(
             // multiplexer retains that immutable capability set, so installation cannot fail.
             multiplex_stream
                 .install_protocol_with_limits(&protocol.cap, limits, move |conn| {
-                    stream::once(async move {
+                    let handshake_frame = handler.handshake_frame();
+                    let connection = stream::once(async move {
                         // A closed gate means authentication failed and the connection is dropped.
                         protocol_ready
                             .wait_for(|started| *started)
@@ -1383,7 +1384,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
                             .then(|| handler.into_connection(direction, remote_peer_id, conn))
                     })
                     .filter_map(future::ready)
-                    .flatten()
+                    .flatten();
+
+                    stream::iter(handshake_frame).chain(connection)
                 })
                 .expect("remaining handler capability was negotiated");
         }
