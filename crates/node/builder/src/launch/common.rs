@@ -447,7 +447,7 @@ impl<R, ChainSpec: EthChainSpec> LaunchContextWith<Attached<WithConfigs<ChainSpe
     where
         ChainSpec: reth_chainspec::EthereumHardforks,
     {
-        PrunerBuilder::new(self.prune_config())
+        PrunerBuilder::for_live_node(self.prune_config(), self.chain_spec().prune_delete_limit())
     }
 
     /// Loads the JWT secret for the engine API

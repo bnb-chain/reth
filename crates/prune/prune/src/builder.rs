@@ -43,6 +43,11 @@ impl PrunerBuilder {
         builder
     }
 
+    /// Builds a live pruner with a per-run delete budget and a 100 ms soft timeout.
+    pub fn for_live_node(config: PruneConfig, delete_limit: usize) -> Self {
+        Self::new(config).delete_limit(delete_limit).timeout(Duration::from_millis(100))
+    }
+
     /// Sets the minimum pruning interval measured in blocks.
     pub const fn block_interval(mut self, block_interval: usize) -> Self {
         self.block_interval = block_interval;
@@ -161,5 +166,17 @@ impl Default for PrunerBuilder {
             minimum_pruning_distance: None,
             finished_exex_height: watch::channel(FinishedExExHeight::NoExExs).1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_pruner_uses_configured_delete_limit_and_soft_timeout() {
+        let builder = PrunerBuilder::for_live_node(PruneConfig::default(), 1234);
+        assert_eq!(builder.delete_limit, 1234);
+        assert_eq!(builder.timeout, Some(Duration::from_millis(100)));
     }
 }
