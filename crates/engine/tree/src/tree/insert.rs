@@ -548,6 +548,12 @@ where
         let (block, error) = error.split();
 
         let validation_err = error.ensure_validation_error()?;
+        if let InsertBlockValidationError::Consensus(err) = &validation_err &&
+            self.consensus.is_transient_error(err)
+        {
+            debug!(target: "engine::tree", hash = %block.hash(), %err, "Deferring payload with transient consensus error");
+            return Ok(PayloadStatus::from_status(PayloadStatusEnum::Accepted));
+        }
 
         // If the error was due to an invalid payload, the payload is added to the
         // invalid headers cache and `Ok` with [PayloadStatusEnum::Invalid] is
@@ -569,22 +575,7 @@ where
                     .map_err(InsertBlockFatalError::from)?
             };
 
-        // keep track of the invalid header unless the consensus impl considers it transient
-        let is_transient = match &validation_err {
-            InsertBlockValidationError::Consensus(err) => self.consensus.is_transient_error(err),
-            _ => false,
-        };
-        if is_transient {
-            warn!(
-                target: "engine::tree",
-                invalid_hash=%block.hash(),
-                invalid_number=block.number(),
-                %validation_err,
-                "Skipping invalid header cache insert for transient validation error",
-            );
-        } else {
-            self.state.invalid_headers.insert(block.block_with_parent());
-        }
+        self.state.invalid_headers.insert(block.block_with_parent());
         self.emit_event(EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::InvalidBlock {
             block: Box::new(block),
             error: validation_err.to_string(),

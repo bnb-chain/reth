@@ -532,6 +532,11 @@ impl<N: NodePrimitives> CanonicalInMemoryState<N> {
         self.inner.chain_info_tracker.subscribe_safe_block()
     }
 
+    /// Subscribes to finalized header hash changes in order.
+    pub fn subscribe_finalized_header_hashes(&self) -> tokio::sync::broadcast::Receiver<B256> {
+        self.inner.chain_info_tracker.subscribe_finalized_header_hashes()
+    }
+
     /// Subscribe to new finalized block events.
     pub fn subscribe_finalized_block(
         &self,

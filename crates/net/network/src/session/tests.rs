@@ -658,3 +658,11 @@ async fn silent_rejected_inbound_releases_disconnect_slot() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(Arc::strong_count(&sessions.disconnections_counter.0), 1);
 }
+
+#[tokio::test]
+async fn missing_session_rejects_local_admission() {
+    let sessions = session_manager();
+    assert!(
+        !sessions.send_message(&PeerId::random(), PeerMessage::NewBlockHashes(Default::default()))
+    );
+}

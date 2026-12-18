@@ -10,12 +10,19 @@ use std::future::Future;
 #[rpc(server, namespace = "eth")]
 pub trait EthFilterApi<T: RpcObject, L: RpcObject> {
     /// Creates a new filter and returns its id.
+    ///
+    /// Retains the requested topic-position count so subsequent polls only match logs with at
+    /// least that many topics, including positions specified as wildcards.
     #[method(name = "newFilter")]
-    async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId>;
+    async fn new_filter(&self, filter: LogFilter) -> RpcResult<FilterId>;
 
     /// Creates a new block filter and returns its id.
     #[method(name = "newBlockFilter")]
     async fn new_block_filter(&self) -> RpcResult<FilterId>;
+
+    /// Creates a filter for future finalized header hashes and returns its id.
+    #[method(name = "newFinalizedHeaderFilter")]
+    async fn new_finalized_header_filter(&self) -> RpcResult<FilterId>;
 
     /// Creates a pending transaction filter and returns its id.
     #[method(name = "newPendingTransactionFilter")]

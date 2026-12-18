@@ -309,6 +309,32 @@ where
     /// This will update the tracked canonical in memory state and do the necessary housekeeping.
     pub(super) fn make_canonical(&mut self, target: B256) -> ProviderResult<()> {
         if let Some(chain_update) = self.on_new_head(target)? {
+            // Recovery can canonicalize an intermediate safe/finalized target before the head.
+            // Check confirmed finality before every such mutation, not after notifying miners.
+            let floor_state = alloy_rpc_types_engine::ForkchoiceState {
+                head_block_hash: target,
+                safe_block_hash: B256::ZERO,
+                finalized_block_hash: self
+                    .canonical_in_memory_state()
+                    .get_finalized_num_hash()
+                    .map_or(B256::ZERO, |block| block.hash),
+            };
+            let sync_state = self
+                .state
+                .forkchoice_state_tracker
+                .sync_target_state()
+                .filter(|state| state.head_block_hash == target);
+            if !self.is_consistent_forkchoice_state(floor_state, Some(&chain_update))? ||
+                if let Some(state) = sync_state {
+                    !self.is_consistent_forkchoice_state(state, Some(&chain_update))?
+                } else {
+                    false
+                }
+            {
+                ::metrics::counter!("engine.recovery.forkchoice_rejected_total").increment(1);
+                debug!(target: "engine::tree", %target, "Deferred canonicalization conflicts with forkchoice constraints");
+                return Ok(());
+            }
             self.on_canonical_chain_update(chain_update);
         }
 

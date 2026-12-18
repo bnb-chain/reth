@@ -1,3 +1,4 @@
+mod prestate;
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Sealable, TxReceipt};
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_genesis::ChainConfig;
@@ -120,6 +121,14 @@ where
     pub fn provider(&self) -> &Eth::Provider {
         self.inner.eth_api.provider()
     }
+    /// Collects debug methods with Go-compatible raw prestate configuration decoding.
+    pub fn into_rpc(self) -> jsonrpsee::RpcModule<Self>
+    where
+        Eth: reth_rpc_eth_api::EthApiTypes,
+        Self: DebugApiServer<RpcTxReq<Eth::NetworkTypes>>,
+    {
+        reth_rpc_api::prestate::with_prestate_config(DebugApiServer::into_rpc(self))
+    }
 }
 
 // === impl DebugApi ===
@@ -195,12 +204,15 @@ where
                     let tx_hash = *tx.tx_hash();
                     let tx_env = eth_api.evm_config().tx_env(tx.cloned());
 
-                    let (next_inspector, output) = executor
-                        .inspect_transaction_without_commit(tx, inspector)
+                    let (next_inspector, observations, output) =
+                        prestate::inspect(inspector, |inspector| {
+                            executor.inspect_transaction_without_commit(tx, inspector)
+                        })
                         .map_err(Eth::Error::from_evm_err)?;
                     inspector = next_inspector;
-                    let result = inspector
+                    let result = observations
                         .get_trace(
+                            &mut inspector,
                             Some(TransactionContext {
                                 block_hash: Some(block.hash()),
                                 tx_hash: Some(tx_hash),
@@ -270,10 +282,12 @@ where
                 while let Some((index, tx)) = transactions.next() {
                     let tx_hash = *tx.tx_hash();
                     let tx_env = eth_api.evm_config().tx_env(tx.cloned());
-                    let output = match executor.inspect_transaction_without_commit(tx, inspector) {
-                        Ok((next_inspector, output)) => {
+                    let (observations, output) = match prestate::inspect(inspector, |inspector| {
+                        executor.inspect_transaction_without_commit(tx, inspector)
+                    }) {
+                        Ok((next_inspector, observations, output)) => {
                             inspector = next_inspector;
-                            output
+                            (observations, output)
                         }
                         Err(err) => {
                             results.push(Some(TraceResult::Error {
@@ -284,7 +298,8 @@ where
                         }
                     };
 
-                    let result = match inspector.get_trace(
+                    let result = match observations.get_trace(
+                        &mut inspector,
                         Some(TransactionContext {
                             block_hash: Some(block.hash()),
                             tx_hash: Some(tx_hash),
@@ -563,22 +578,30 @@ where
                 let limits =
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size)
                         .limit(eth_api.trace_limits());
-                let mut inspector = tracer_interrupt.attach(inspector.with_limits(limits));
+                let inspector = tracer_interrupt.attach(inspector.with_limits(limits));
                 // configure env for the target transaction
                 let tx_env = eth_api.evm_config().tx_env(tx);
-                let InspectedTx { mut inspector, result, evm_env } = eth_api
-                    .inspect_transaction_in_block(
-                        &block,
-                        &mut db,
-                        |replayed_logs| {
-                            inspector.set_next_log_index(next_log_index + replayed_logs);
-                            inspector
-                        },
-                        index,
-                        bal.as_deref(),
-                    )?;
-                let trace = inspector
+                let (mut inspector, observations, (result, evm_env)) =
+                    prestate::inspect(inspector, |mut inspector| {
+                        eth_api
+                            .inspect_transaction_in_block(
+                                &block,
+                                &mut db,
+                                |replayed_logs| {
+                                    crate::native_reads::clear();
+                                    inspector.0.set_next_log_index(next_log_index + replayed_logs);
+                                    inspector
+                                },
+                                index,
+                                bal.as_deref(),
+                            )
+                            .map(|InspectedTx { inspector, result, evm_env }| {
+                                (inspector, (result, evm_env))
+                            })
+                    })?;
+                let trace = observations
                     .get_trace(
+                        &mut inspector,
                         Some(TransactionContext {
                             block_hash: Some(block.hash()),
                             tx_index: Some(index),
@@ -648,10 +671,12 @@ where
                 )
                 .limit(this.eth_api().trace_limits());
                 let inspector = tracer_interrupt.attach(inspector.with_limits(limits));
-                let (mut inspector, res) =
-                    this.eth_api().inspect(&mut *db, evm_env.clone(), &tx_env, inspector)?;
-                let trace = inspector
-                    .get_trace(None, &tx_env, evm_env.block_env(), &res, db)
+                let (mut inspector, observations, res) =
+                    prestate::inspect(inspector, |inspector| {
+                        this.eth_api().inspect(&mut *db, evm_env.clone(), &tx_env, inspector)
+                    })?;
+                let trace = observations
+                    .get_trace(&mut inspector, None, &tx_env, evm_env.block_env(), &res, db)
                     .map_err(Eth::Error::from_eth_err)?;
                 Ok(trace)
             });
@@ -716,10 +741,12 @@ where
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size)
                         .limit(eth_api.trace_limits());
                 let inspector = tracer_interrupt.attach(inspector.with_limits(limits));
-                let (mut inspector, res) =
-                    eth_api.inspect(&mut db, evm_env.clone(), &tx_env, inspector)?;
-                let trace = inspector
-                    .get_trace(None, &tx_env, evm_env.block_env(), &res, &mut db)
+                let (mut inspector, observations, res) =
+                    prestate::inspect(inspector, |inspector| {
+                        eth_api.inspect(&mut db, evm_env.clone(), &tx_env, inspector)
+                    })?;
+                let trace = observations
+                    .get_trace(&mut inspector, None, &tx_env, evm_env.block_env(), &res, &mut db)
                     .map_err(Eth::Error::from_eth_err)?;
 
                 Ok(trace)
@@ -822,13 +849,22 @@ where
                             eth_api.prepare_call_env(evm_env.clone(), tx, &mut db, overrides)?;
                         budget.admit(&mut tx_env)?;
 
-                        let (next_inspector, res) = eth_api
-                            .inspect(&mut db, evm_env.clone(), &tx_env, inspector)
+                        let (next_inspector, observations, res) =
+                            prestate::inspect(inspector, |inspector| {
+                                eth_api.inspect(&mut db, evm_env.clone(), &tx_env, inspector)
+                            })
                             .map_err(|err| budget.map_call_err(err))?;
                         budget.charge(&res.result)?;
                         inspector = next_inspector;
-                        let trace = inspector
-                            .get_trace(None, &tx_env, evm_env.block_env(), &res, &mut db)
+                        let trace = observations
+                            .get_trace(
+                                &mut inspector,
+                                None,
+                                &tx_env,
+                                evm_env.block_env(),
+                                &res,
+                                &mut db,
+                            )
                             .map_err(Eth::Error::from_eth_err)?;
                         response.charge(&inspector);
 

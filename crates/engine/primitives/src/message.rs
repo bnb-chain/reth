@@ -1,8 +1,9 @@
 use crate::{
-    error::BeaconForkChoiceUpdateError, BeaconOnNewPayloadError, ExecutionPayload, ForkchoiceStatus,
+    error::BeaconForkChoiceUpdateError, BeaconOnNewPayloadError, ExecutionPayload,
+    ForkchoiceStatus, TotalDifficultyError,
 };
 use alloy_eips::eip4895::Withdrawal;
-use alloy_primitives::{Bytes, B256};
+use alloy_primitives::{Bytes, B256, U256};
 use alloy_rpc_types_engine::{
     ExecutionData, ForkchoiceState, ForkchoiceUpdateError, ForkchoiceUpdated, PayloadId,
     PayloadStatus, PayloadStatusEnum,
@@ -13,7 +14,7 @@ use core::{
     pin::Pin,
     task::{ready, Context, Poll},
 };
-use futures::{future::Either, FutureExt, TryFutureExt};
+use futures::{future::Either, FutureExt};
 use reth_errors::RethResult;
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::PayloadTypes;
@@ -293,14 +294,27 @@ pub enum BeaconEngineMessage<Payload: PayloadTypes> {
         state: ForkchoiceState,
         /// The payload attributes for block building.
         payload_attrs: Option<Payload::PayloadAttributes>,
+        /// Whether to preserve the Engine's current finalized checkpoint when applying this
+        /// update.
+        preserve_finalized: bool,
         /// The sender for returning forkchoice updated result.
         tx: oneshot::Sender<RethResult<OnForkChoiceUpdated>>,
+    },
+    /// Internal read-only query for the exact branch identified by `hash`.
+    QueryTd {
+        /// The caller's tracing context.
+        cause: Span,
+        /// Block hash; heights are never used to substitute a canonical sibling.
+        hash: B256,
+        /// `None` means the block or an ancestor is unavailable.
+        tx: oneshot::Sender<Result<Option<U256>, TotalDifficultyError>>,
     },
 }
 
 impl<Payload: PayloadTypes> Display for BeaconEngineMessage<Payload> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::QueryTd { hash, .. } => write!(f, "QueryTd({hash})"),
             Self::NewPayload { payload, .. } => {
                 write!(
                     f,
@@ -401,28 +415,55 @@ where
         state: ForkchoiceState,
         payload_attrs: Option<Payload::PayloadAttributes>,
     ) -> Result<ForkchoiceUpdated, BeaconForkChoiceUpdateError> {
-        self.send_fork_choice_updated(state, payload_attrs)
-            .map_err(|_| BeaconForkChoiceUpdateError::EngineUnavailable)
-            .await?
+        self.send_fork_choice_updated(state, payload_attrs, false).await
+    }
+
+    /// Applies a locally computed forkchoice without lowering or reorging out known finality.
+    pub async fn fork_choice_updated_preserving_finality(
+        &self,
+        state: ForkchoiceState,
+    ) -> Result<ForkchoiceUpdated, BeaconForkChoiceUpdateError> {
+        self.send_fork_choice_updated(state, None, true).await
+    }
+
+    async fn send_fork_choice_updated(
+        &self,
+        state: ForkchoiceState,
+        payload_attrs: Option<Payload::PayloadAttributes>,
+        preserve_finalized: bool,
+    ) -> Result<ForkchoiceUpdated, BeaconForkChoiceUpdateError> {
+        let (tx, rx) = oneshot::channel();
+        self.to_engine
+            .send(BeaconEngineMessage::ForkchoiceUpdated {
+                cause: Span::current(),
+                state,
+                payload_attrs,
+                preserve_finalized,
+                tx,
+            })
+            .map_err(|_| BeaconForkChoiceUpdateError::EngineUnavailable)?;
+        rx.await
+            .map_err(|_| BeaconForkChoiceUpdateError::EngineUnavailable)?
             .map_err(BeaconForkChoiceUpdateError::internal)?
             .await
     }
 
-    /// Sends a forkchoice update message to the beacon consensus engine and returns the receiver to
-    /// wait for a response.
-    fn send_fork_choice_updated(
-        &self,
-        state: ForkchoiceState,
-        payload_attrs: Option<Payload::PayloadAttributes>,
-    ) -> oneshot::Receiver<RethResult<OnForkChoiceUpdated>> {
+    /// Queries total difficulty for an exact block hash after payload validation.
+    ///
+    /// This is an internal request, not a JSON-RPC method. The engine walks the available
+    /// branch back to a persisted TD anchor. `None` means missing ancestry, never zero TD.
+    /// The caller must retry after obtaining missing blocks rather than infer chain weight.
+    pub async fn query_td(&self, hash: B256) -> Result<Option<U256>, TotalDifficultyError> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.to_engine.send(BeaconEngineMessage::ForkchoiceUpdated {
-            cause: Span::current(),
-            state,
-            payload_attrs,
-            tx,
-        });
-        rx
+        self.to_engine
+            .send(BeaconEngineMessage::QueryTd { cause: Span::current(), hash, tx })
+            .map_err(|_| TotalDifficultyError::EngineUnavailable)?;
+        // A slow or stopped engine must not retain a forkchoice waiter indefinitely.
+        const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+        tokio::time::timeout(QUERY_TIMEOUT, rx)
+            .await
+            .map_err(|_| TotalDifficultyError::Timeout)?
+            .map_err(|_| TotalDifficultyError::EngineUnavailable)?
     }
 }
 

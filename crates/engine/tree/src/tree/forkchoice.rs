@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatus, PayloadStatusEnum};
 use reth_chain_state::NewCanonicalChain;
@@ -57,8 +58,17 @@ where
     #[instrument(level = "debug", target = "engine::tree", skip_all, fields(head = % state.head_block_hash, safe = % state.safe_block_hash,finalized = % state.finalized_block_hash))]
     pub(super) fn on_forkchoice_updated(
         &mut self,
-        state: ForkchoiceState,
+        mut state: ForkchoiceState,
         attrs: Option<T::PayloadAttributes>,
+    ) -> ProviderResult<TreeOutcome<OnForkChoiceUpdated>> {
+        self.on_forkchoice_updated_guarded(&mut state, attrs, None)
+    }
+
+    pub(super) fn on_forkchoice_updated_guarded(
+        &mut self,
+        state: &mut ForkchoiceState,
+        attrs: Option<T::PayloadAttributes>,
+        finalized_guard: Option<BlockNumHash>,
     ) -> ProviderResult<TreeOutcome<OnForkChoiceUpdated>> {
         trace!(target: "engine::tree", ?attrs, "invoked forkchoice update");
 
@@ -66,23 +76,33 @@ where
         self.record_forkchoice_metrics();
 
         // Pre-validation of forkchoice state
-        if let Some(early_result) = self.validate_forkchoice_state(state)? {
+        // Deferred recovery must retain the same finalized constraint after this message ends.
+        let mut recovery_state = *state;
+        if let Some(floor) = finalized_guard {
+            recovery_state.finalized_block_hash = floor.hash;
+        }
+        if let Some(early_result) = self.validate_forkchoice_state(recovery_state)? {
+            if early_result.forkchoice_status() == reth_engine_primitives::ForkchoiceStatus::Syncing
+            {
+                *state = recovery_state;
+            }
             return Ok(TreeOutcome::new(early_result));
         }
 
         // Return early if we are on the correct fork
-        if let Some(result) = self.handle_canonical_head(state, &attrs)? {
+        if let Some(result) = self.handle_canonical_head(*state, &attrs)? {
             return Ok(result);
         }
 
         // Attempt to apply a chain update when the head differs from our canonical chain.
         // This handles reorgs and chain extensions by making the specified head canonical.
-        if let Some(result) = self.apply_chain_update(state, &attrs)? {
+        if let Some(result) = self.apply_chain_update(*state, &attrs, finalized_guard)? {
             return Ok(result);
         }
 
         // Fallback that ensures to catch up to the network's state.
-        self.handle_missing_block(state)
+        *state = recovery_state;
+        self.handle_missing_block(*state)
     }
 
     /// Records metrics for forkchoice updated calls
@@ -203,6 +223,7 @@ where
         &mut self,
         state: ForkchoiceState,
         attrs: &Option<T::PayloadAttributes>,
+        finalized_guard: Option<BlockNumHash>,
     ) -> ProviderResult<Option<TreeOutcome<OnForkChoiceUpdated>>> {
         // Check if the head is already part of the canonical chain
         if let Ok(Some(canonical_header)) = self.find_canonical_header(state.head_block_hash) {
@@ -262,6 +283,18 @@ where
 
         // Ensure we can apply a new chain update for the head block
         if let Some(chain_update) = self.on_new_head(state.head_block_hash)? {
+            if let Some(floor) = finalized_guard &&
+                !self.is_consistent_forkchoice_state(
+                    ForkchoiceState {
+                        head_block_hash: state.head_block_hash,
+                        safe_block_hash: B256::ZERO,
+                        finalized_block_hash: floor.hash,
+                    },
+                    Some(&chain_update),
+                )?
+            {
+                return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::invalid_state())));
+            }
             if !self.is_consistent_forkchoice_state(state, Some(&chain_update))? {
                 return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::invalid_state())));
             }

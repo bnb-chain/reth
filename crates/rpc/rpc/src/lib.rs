@@ -31,6 +31,7 @@ mod debug;
 mod engine;
 pub mod eth;
 mod miner;
+pub mod native_reads;
 mod net;
 mod otterscan;
 mod reth;

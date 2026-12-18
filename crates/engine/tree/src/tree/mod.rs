@@ -1,12 +1,15 @@
 use crate::{
     backfill::{BackfillAction, BackfillSyncState},
     chain::FromOrchestrator,
-    engine::{DownloadRequest, EngineApiEvent, EngineApiKind, EngineApiRequest, FromEngine},
+    engine::{
+        DownloadRequest, EngineApiEvent, EngineApiKind, EngineApiRequest, FromEngine,
+        LocalBlockOutcome,
+    },
     persistence::PersistenceHandle,
 };
-use alloy_consensus::BlockHeader;
+use alloy_consensus::{BlockHeader, Sealable};
 use alloy_eips::BlockNumHash;
-use alloy_primitives::{map::B256Map, B256};
+use alloy_primitives::{map::B256Map, B256, U256};
 use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatus, PayloadStatusEnum};
 use error::InsertBlockFatalError;
 use payload_build::PayloadBuildTracker;
@@ -21,13 +24,13 @@ use reth_concurrency::sync::{
 use reth_consensus::FullConsensus;
 use reth_engine_primitives::{
     BeaconEngineMessage, ConsensusEngineEvent, ExecutionPayload, ForkchoiceStateTracker,
-    NewPayloadTimings, OnForkChoiceUpdated,
+    NewPayloadTimings, OnForkChoiceUpdated, TotalDifficultyError,
 };
 use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::NodePrimitives;
+use reth_primitives_traits::{Block as _, NodePrimitives, SealedHeader};
 use reth_provider::{
     BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, PruneCheckpointReader,
     StageCheckpointReader, StateProviderFactory, StateReader, StorageChangeSetReader,
@@ -667,6 +670,7 @@ where
         if let FromEngine::TimedRequest { request, queued_at } = &msg {
             let kind = match request {
                 EngineApiRequest::InsertExecutedBlock(_) => "local_insert",
+                EngineApiRequest::InsertExecutedBlockAndForkchoice { .. } => "local_insert_fcu",
                 EngineApiRequest::Beacon(BeaconEngineMessage::ForkchoiceUpdated { .. }) => "fcu",
                 _ => "other",
             };
@@ -694,52 +698,22 @@ where
             FromEngine::Request(request) | FromEngine::TimedRequest { request, .. } => {
                 match request {
                     EngineApiRequest::InsertExecutedBlock(payload) => {
-                        let _stage = handoff_metrics::HandoffStage::new("insert_executed_total");
-                        let block_num_hash = payload.recovered_block.num_hash();
-                        if block_num_hash.number <= self.state.tree_state.canonical_block_number() {
-                            // outdated block that can be skipped
-                            return Ok(ops::ControlFlow::Continue(()))
+                        if let Err(err) = self.insert_executed_block(payload) {
+                            warn!(target: "engine::tree", %err, "Failed to insert already executed block");
                         }
-
-                        if self.state.tree_state.contains_hash(&block_num_hash.hash) {
-                            // block already known to the tree (e.g. delivered via newPayload first)
-                            return Ok(ops::ControlFlow::Continue(()))
+                    }
+                    EngineApiRequest::InsertExecutedBlockAndForkchoice {
+                        payload,
+                        state,
+                        expected_head,
+                        cause,
+                        tx,
+                    } => {
+                        let _cause = cause.enter();
+                        let result = self.on_local_block(payload, state, expected_head)?;
+                        if tx.send(result).is_err() {
+                            debug!(target: "engine::tree", "Local block result receiver dropped; queued mutation was not cancelled");
                         }
-
-                        debug!(target: "engine::tree", block=?block_num_hash, "inserting already executed block");
-                        let now = Instant::now();
-
-                        let block = match self.payload_validator.on_inserted_executed_block(payload)
-                        {
-                            Ok(block) => block,
-                            Err(err) => {
-                                warn!(target: "engine::tree", %err, block=?block_num_hash, "Failed to insert already executed block");
-                                return Ok(ops::ControlFlow::Continue(()))
-                            }
-                        };
-
-                        let is_pending = self.state.tree_state.canonical_block_hash() ==
-                            block.recovered_block().parent_hash();
-
-                        if is_pending {
-                            debug!(target: "engine::tree", pending=?block_num_hash, "updating pending block");
-                            self.canonical_in_memory_state_writer.set_pending_block(block.clone());
-                        } else {
-                            self.canonical_in_memory_state_writer.insert_executed(block.clone());
-                        }
-                        self.state
-                            .tree_state
-                            .overlay_manager
-                            .precompute_child_execution_overlays(block_num_hash.hash);
-                        self.metrics
-                            .engine
-                            .executed_blocks
-                            .set(self.state.tree_state.block_count() as f64);
-
-                        self.metrics.engine.inserted_already_executed_blocks.increment(1);
-                        self.emit_event(EngineApiEvent::BeaconConsensus(
-                            ConsensusEngineEvent::CanonicalBlockAdded(block, now.elapsed()),
-                        ));
                     }
                     EngineApiRequest::IsBlockKnown { hash, tx } => {
                         let known = self.state.tree_state.contains_hash(&hash) ||
@@ -754,50 +728,38 @@ where
                     }
                     EngineApiRequest::Beacon(request) => {
                         match request {
+                            BeaconEngineMessage::QueryTd { cause, hash, tx } => {
+                                let _cause = cause.enter();
+                                if !tx.is_closed() && tx.send(self.query_td(hash)).is_err() {
+                                    debug!(target: "engine::tree", %hash, "TD query receiver dropped");
+                                }
+                            }
                             BeaconEngineMessage::ForkchoiceUpdated {
                                 cause,
                                 state,
                                 payload_attrs,
+                                preserve_finalized,
                                 tx,
                             } => {
                                 let _cause = cause.enter();
-                                let has_attrs = payload_attrs.is_some();
-
                                 let start = Instant::now();
-                                let stage = handoff_metrics::HandoffStage::new("fcu_process");
-                                let mut output = self.on_forkchoice_updated(state, payload_attrs);
-                                drop(stage);
+                                let mut state = state;
+                                // Read the floor on the tree thread: it may have advanced since
+                                // the caller prepared or queued this request.
+                                let floor = if preserve_finalized {
+                                    self.canonical_in_memory_state().get_finalized_num_hash()
+                                } else {
+                                    None
+                                };
+                                let output = match self.preserve_finality(&mut state, floor) {
+                                    Ok(true) => {
+                                        self.process_forkchoice(&mut state, payload_attrs, floor)?
+                                    }
+                                    Ok(false) => Ok(OnForkChoiceUpdated::invalid_state()),
+                                    Err(err) => Err(err),
+                                };
 
-                                if let Ok(res) = &mut output {
-                                    // track last received forkchoice state
-                                    self.state
-                                        .forkchoice_state_tracker
-                                        .set_latest(state, res.outcome.forkchoice_status());
-
-                                    // emit an event about the handled FCU
-                                    self.emit_event(ConsensusEngineEvent::ForkchoiceUpdated(
-                                        state,
-                                        res.outcome.forkchoice_status(),
-                                    ));
-
-                                    // handle the event if any
-                                    self.on_maybe_tree_event(res.event.take())?;
-                                }
-
-                                if let Err(ref err) = output {
-                                    error!(target: "engine::tree", %err, ?state, "Error processing forkchoice update");
-                                }
-
-                                self.metrics.engine.forkchoice_updated.update_response_metrics(
-                                    start,
-                                    &mut self.metrics.engine.new_payload.latest_finish_at,
-                                    has_attrs,
-                                    &output,
-                                );
-
-                                if let Err(err) =
-                                    tx.send(output.map(|o| o.outcome).map_err(Into::into))
-                                {
+                                if let Err(err) = tx.send(output.map_err(Into::into)) {
                                     self.metrics
                                         .engine
                                         .failed_forkchoice_updated_response_deliveries
@@ -939,6 +901,202 @@ where
             }
         }
         Ok(ops::ControlFlow::Continue(()))
+    }
+
+    /// Index without selecting a head. Legacy callers keep fire-and-forget behavior.
+    fn insert_executed_block(
+        &mut self,
+        payload: reth_payload_primitives::BuiltPayloadExecutedBlock<N>,
+    ) -> ProviderResult<bool> {
+        let _stage = handoff_metrics::HandoffStage::new("insert_executed_total");
+        let block_num_hash = payload.recovered_block.num_hash();
+        if block_num_hash.number <= self.state.tree_state.canonical_block_number() {
+            return Ok(self.state.tree_state.contains_hash(&block_num_hash.hash));
+        }
+        if self.state.tree_state.contains_hash(&block_num_hash.hash) {
+            return Ok(true);
+        }
+        debug!(target: "engine::tree", block=?block_num_hash, "inserting already executed block");
+        let now = Instant::now();
+        let block = self.payload_validator.on_inserted_executed_block(payload)?;
+        let is_pending =
+            self.state.tree_state.canonical_block_hash() == block.recovered_block().parent_hash();
+        if is_pending {
+            self.canonical_in_memory_state_writer.set_pending_block(block.clone());
+        } else {
+            self.canonical_in_memory_state_writer.insert_executed(block.clone());
+        }
+        self.state
+            .tree_state
+            .overlay_manager
+            .precompute_child_execution_overlays(block_num_hash.hash);
+        self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
+        self.metrics.engine.inserted_already_executed_blocks.increment(1);
+        self.emit_event(EngineApiEvent::BeaconConsensus(
+            ConsensusEngineEvent::CanonicalBlockAdded(block, now.elapsed()),
+        ));
+        Ok(true)
+    }
+
+    /// Share tracker updates, events, sync actions and metrics with ordinary FCU requests.
+    fn process_forkchoice(
+        &mut self,
+        state: &mut ForkchoiceState,
+        attrs: Option<T::PayloadAttributes>,
+        finalized_guard: Option<BlockNumHash>,
+    ) -> Result<ProviderResult<OnForkChoiceUpdated>, InsertBlockFatalError> {
+        let has_attrs = attrs.is_some();
+        let start = Instant::now();
+        let stage = handoff_metrics::HandoffStage::new("fcu_process");
+        let mut output = if finalized_guard.is_some() {
+            self.on_forkchoice_updated_guarded(state, attrs, finalized_guard)
+        } else {
+            self.on_forkchoice_updated(*state, attrs)
+        };
+        drop(stage);
+        if let Ok(res) = &mut output {
+            self.state.forkchoice_state_tracker.set_latest(*state, res.outcome.forkchoice_status());
+            self.emit_event(ConsensusEngineEvent::ForkchoiceUpdated(
+                *state,
+                res.outcome.forkchoice_status(),
+            ));
+            self.on_maybe_tree_event(res.event.take())?;
+        }
+        if let Err(err) = &output {
+            error!(target: "engine::tree", %err, ?state, "Error processing forkchoice update");
+        }
+        self.metrics.engine.forkchoice_updated.update_response_metrics(
+            start,
+            &mut self.metrics.engine.new_payload.latest_finish_at,
+            has_attrs,
+            &output,
+        );
+        Ok(output.map(|output| output.outcome))
+    }
+
+    /// One tree turn: index, reject a stale selection, then run full FCU processing.
+    fn on_local_block(
+        &mut self,
+        payload: reth_payload_primitives::BuiltPayloadExecutedBlock<N>,
+        mut state: ForkchoiceState,
+        expected_head: B256,
+    ) -> Result<ProviderResult<LocalBlockOutcome>, InsertBlockFatalError> {
+        let hash = payload.recovered_block.hash();
+        let retained = match self.insert_executed_block(payload) {
+            Ok(true) => true,
+            Ok(false) => match self.provider.block_number(hash) {
+                Ok(number) => number.is_some(),
+                Err(error) => return Ok(Err(error)),
+            },
+            Err(error) => return Ok(Err(error)),
+        };
+        if !retained {
+            return Ok(Ok(LocalBlockOutcome::NotRetained));
+        }
+        let actual_head = self.state.tree_state.current_canonical_head;
+        if expected_head != actual_head.hash {
+            return Ok(Ok(LocalBlockOutcome::StaleHead { actual_head }));
+        }
+        let finalized_guard = self.canonical_in_memory_state().get_finalized_num_hash();
+        match self.preserve_finality(&mut state, finalized_guard) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Ok(LocalBlockOutcome::FinalityConflict)),
+            Err(error) => return Ok(Err(error)),
+        }
+        let outcome = match self.process_forkchoice(&mut state, None, finalized_guard)? {
+            Ok(outcome) => outcome,
+            Err(error) => return Ok(Err(error)),
+        };
+        Ok(Ok(LocalBlockOutcome::Forkchoice {
+            outcome,
+            state,
+            canonical_head: self.state.tree_state.current_canonical_head,
+            finalized: self.canonical_in_memory_state().get_finalized_num_hash(),
+            safe: self.canonical_in_memory_state().get_safe_num_hash(),
+        }))
+    }
+
+    /// A stale snapshot must not lower already-confirmed finality. Safe may otherwise
+    /// change under Parlia reorgs; it is raised only when it is older than the finalized floor.
+    fn preserve_finality(
+        &self,
+        state: &mut ForkchoiceState,
+        floor: Option<BlockNumHash>,
+    ) -> ProviderResult<bool> {
+        let Some(floor) = floor else { return Ok(true) };
+        if state.finalized_block_hash.is_zero() {
+            state.finalized_block_hash = floor.hash;
+        } else if let Some(requested) = self.sealed_header_by_hash(state.finalized_block_hash)? {
+            if requested.number() < floor.number {
+                state.finalized_block_hash = floor.hash;
+            } else if requested.number() == floor.number && requested.hash() != floor.hash {
+                return Ok(false);
+            }
+        }
+        if let Some(safe) = self.sealed_header_by_hash(state.safe_block_hash)? &&
+            safe.number() < floor.number
+        {
+            state.safe_block_hash = floor.hash;
+        }
+        Ok(true)
+    }
+
+    /// Computes exact branch TD from executed headers and an exact-hash provider anchor.
+    /// Missing ancestry is retriable; a persisted tip never limits the fork walk.
+    fn query_td(&self, hash: B256) -> Result<Option<U256>, TotalDifficultyError> {
+        let mut cursor = hash;
+        let mut expected_number = None;
+        let mut suffix = U256::ZERO;
+        // Bound synchronous work on the engine thread. The provider separately bounds its
+        // anchor lookup and binds header/TD reads against concurrent static-file rewrites.
+        const MAX_TD_QUERY_HEADERS: usize = 8192;
+        for _ in 0..MAX_TD_QUERY_HEADERS {
+            let memory_header = self
+                .state
+                .tree_state
+                .sealed_header_by_hash(&cursor)
+                .or_else(|| self.canonical_in_memory_state().header_by_hash(cursor));
+            let (header, anchor_td) = match memory_header {
+                Some(header) => (header, None),
+                None => {
+                    // Independent block_hash(number) / header_td_by_number(number) reads
+                    // cannot establish a branch binding while persistence rewrites static files.
+                    let Some((block, td)) = self.provider.block_with_td_by_hash(cursor)? else {
+                        return Ok(None);
+                    };
+                    let header = SealedHeader::seal_slow(block.header().clone());
+                    if header.hash() != cursor {
+                        return Ok(None);
+                    }
+                    (header, Some(td))
+                }
+            };
+            if let Some(expected) = expected_number &&
+                header.number() != expected
+            {
+                return Err(TotalDifficultyError::InvalidAncestry {
+                    hash: cursor,
+                    expected,
+                    actual: header.number(),
+                });
+            }
+            if let Some(base) = anchor_td {
+                return base
+                    .checked_add(suffix)
+                    .map(Some)
+                    .ok_or(TotalDifficultyError::Overflow { hash: cursor });
+            }
+            suffix = suffix
+                .checked_add(header.difficulty())
+                .ok_or(TotalDifficultyError::Overflow { hash: cursor })?;
+            if header.number() == 0 {
+                // Even a configured genesis alias must prove this actual header's hash.
+                return Ok((header.header().hash_slow() == cursor).then_some(suffix));
+            }
+            expected_number = Some(header.number() - 1);
+            cursor = header.parent_hash();
+        }
+        Err(TotalDifficultyError::WalkLimit { hash, limit: MAX_TD_QUERY_HEADERS })
     }
 
     /// Convenience function to handle an optional tree event.
