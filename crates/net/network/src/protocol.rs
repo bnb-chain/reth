@@ -57,6 +57,15 @@ pub trait ConnectionHandler: Send + Sync + 'static {
         ProtocolIngressLimits::default()
     }
 
+    /// Returns an optional first frame for peers that wait for it before sending eth `Status`.
+    ///
+    /// Called once for a negotiated satellite protocol, before the eth handshake. The frame
+    /// starts with the protocol-local message ID and must be safe to send before peer validation.
+    /// Returning `None` keeps all output gated on a successful handshake.
+    fn handshake_frame(&self) -> Option<BytesMut> {
+        None
+    }
+
     /// Invoked when the `RLPx` connection has been established by the peer does not share the
     /// protocol.
     fn on_unsupported_by_peer(
@@ -214,6 +223,8 @@ pub(crate) trait DynConnectionHandler: Send + Sync + 'static {
 
     fn inbound_limits(&self) -> ProtocolIngressLimits;
 
+    fn handshake_frame(&self) -> Option<BytesMut>;
+
     fn on_unsupported_by_peer(
         self: Box<Self>,
         supported: &SharedCapabilities,
@@ -236,6 +247,10 @@ impl<T: ConnectionHandler> DynConnectionHandler for T {
 
     fn inbound_limits(&self) -> ProtocolIngressLimits {
         T::inbound_limits(self)
+    }
+
+    fn handshake_frame(&self) -> Option<BytesMut> {
+        T::handshake_frame(self)
     }
 
     fn on_unsupported_by_peer(
