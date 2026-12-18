@@ -31,17 +31,17 @@ use crate::{
     error::StateRootTaskError,
 };
 use alloy_primitives::B256;
-use crossbeam_channel::{unbounded, Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
-use reth_primitives_traits::FastInstant as Instant;
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    channel::{unbounded, Receiver, Sender},
+    time::FastInstant as Instant,
+};
 use reth_provider::{DatabaseProviderROFactory, ProviderError, ProviderResult, StateProofProvider};
 use reth_tasks::{Runtime, WorkerPool};
 use reth_trie::{DecodedMultiProofV2, MultiProofTargetsV2, ProofV2Target};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tracing::{debug, debug_span, error, instrument, trace};
@@ -108,20 +108,20 @@ pub struct ProofWorkerHandle {
     /// Progress shared with the state-root pipeline.
     diagnostics: Arc<RootTaskDiagnostics>,
     /// Dropping the only sender wakes every idle worker, even with buffered work remaining.
-    cancel_tx: Option<CrossbeamSender<()>>,
+    cancel_tx: Option<Sender<()>>,
     /// Shared cancellation timestamp also gates sessions that have not started yet.
     cancelled_at: Arc<OnceLock<Instant>>,
     /// Normal completion must not be counted as cancelled work.
     completed: Arc<AtomicBool>,
     /// Sender shared with the workers, kept so that [`Self::results`] never disconnects while the
     /// handle is alive.
-    _result_tx: CrossbeamSender<ProofWorkerResult>,
+    _result_tx: Sender<ProofWorkerResult>,
     /// Results sent by both worker pools.
-    result_rx: CrossbeamReceiver<ProofWorkerResult>,
+    result_rx: Receiver<ProofWorkerResult>,
     /// Direct sender to storage worker pool
-    storage_work_tx: CrossbeamSender<StorageProofJob>,
+    storage_work_tx: Sender<StorageProofJob>,
     /// Direct sender to account worker pool
-    account_work_tx: CrossbeamSender<AccountProofJob>,
+    account_work_tx: Sender<AccountProofJob>,
     /// Per-worker availability flags for storage workers. Used to determine whether to chunk
     /// multiproofs.
     storage_availability: Arc<AvailabilitySheet>,
@@ -301,7 +301,7 @@ impl ProofWorkerHandle {
     ///
     /// Results arrive in completion order. The receiver never disconnects while the handle is
     /// alive.
-    pub const fn results(&self) -> &CrossbeamReceiver<ProofWorkerResult> {
+    pub const fn results(&self) -> &Receiver<ProofWorkerResult> {
         &self.result_rx
     }
 
@@ -594,14 +594,14 @@ struct ProofWorker<Factory, J> {
     /// Shared task context with database factory and prefix sets
     task_ctx: ProofTaskCtx<Factory>,
     /// Channel for receiving jobs
-    work_rx: CrossbeamReceiver<J>,
+    work_rx: Receiver<J>,
     /// Disconnects when the owner drops; independent of buffered job channels.
-    cancel_rx: CrossbeamReceiver<()>,
+    cancel_rx: Receiver<()>,
     cancelled_at: Arc<OnceLock<Instant>>,
     /// Normal completion must not be counted as cancelled work.
     completed: Arc<AtomicBool>,
     /// Sender for job results and worker failures
-    result_tx: CrossbeamSender<ProofWorkerResult>,
+    result_tx: Sender<ProofWorkerResult>,
     /// Per-worker availability flags
     availability: Arc<AvailabilitySheet>,
     /// Metrics shared by all workers of the handle.
@@ -638,6 +638,9 @@ impl<Factory: DatabaseProviderROFactory, J> ProofWorker<Factory, J> {
     /// job's result, advertising the worker as busy while a job runs. Returns the total time spent
     /// waiting for jobs.
     ///
+    /// Jobs received after the handle is dropped are discarded without running, so a cancelled
+    /// block's backlog does not delay the workers of the next block on the same pools.
+    ///
     /// A job that panics sends [`ProofJobError::Panicked`] instead of its result, so the job's
     /// receiver fails instead of waiting for a result that never arrives. The worker then replaces
     /// its provider, whose cached proof state must not be reused after a panic, and moves on to the
@@ -658,7 +661,7 @@ impl<Factory: DatabaseProviderROFactory, J> ProofWorker<Factory, J> {
             if self.is_cancelled() {
                 break;
             }
-            let job = crossbeam_channel::select_biased! {
+            let job = reth_concurrency::sync::channel::select_biased! {
                 recv(self.cancel_rx) -> _ => break,
                 recv(self.work_rx) -> job => match job {
                     Ok(job) => job,
@@ -679,7 +682,7 @@ impl<Factory: DatabaseProviderROFactory, J> ProofWorker<Factory, J> {
                     jitter_us = jitter.as_micros(),
                     "Proof worker applying proof jitter"
                 );
-                std::thread::sleep(jitter);
+                reth_concurrency::sync::thread::sleep(jitter);
             }
 
             // Cancellation can arrive during dequeue or diagnostic jitter. A call already
@@ -953,8 +956,8 @@ impl From<ProofJobError> for StateRootTaskError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossbeam_channel::RecvTimeoutError;
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::sync::channel::{bounded, RecvTimeoutError};
     use reth_provider::test_utils::create_test_provider_factory_with_chain_spec;
     use std::sync::Arc;
 
@@ -991,7 +994,7 @@ mod tests {
     }
 
     /// Ensures `ProofWorkerHandle::new` spawns workers correctly.
-    #[test]
+    #[reth_concurrency::test]
     fn spawn_proof_workers_creates_handle() {
         let chain_spec = Arc::new(ChainSpec::default());
         let provider_factory = create_test_provider_factory_with_chain_spec(chain_spec);
@@ -1027,7 +1030,7 @@ mod tests {
     }
 
     /// Ensures a single pool serves quarter, half, and full-capacity worker counts.
-    #[test]
+    #[reth_concurrency::test]
     fn single_pool_serves_fractional_worker_counts() {
         let provider_factory =
             create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
@@ -1107,15 +1110,15 @@ mod tests {
             // initialization error is a message here, rather than a successful shutdown.
             assert!(matches!(
                 results.recv_timeout(Duration::from_secs(30)),
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+                Err(RecvTimeoutError::Disconnected)
             ));
         }
     }
 
     fn cancellation_test_worker(
-        cancel_rx: CrossbeamReceiver<()>,
+        cancel_rx: Receiver<()>,
         cancelled_at: Arc<OnceLock<Instant>>,
-        work_rx: CrossbeamReceiver<usize>,
+        work_rx: Receiver<usize>,
     ) -> ProofWorker<impl DatabaseProviderROFactory + Send + Sync + 'static, usize> {
         let (result_tx, _) = unbounded();
         ProofWorker {
@@ -1278,5 +1281,54 @@ mod tests {
         assert!(proof.account_proofs.is_empty());
         assert_eq!(completed, vec![1]);
         assert_eq!(worker.availability.active_jobs.load(Ordering::Acquire), 0);
+    }
+
+    /// Ensures jobs still queued when the handle is dropped are discarded, so a cancelled block's
+    /// backlog does not hold the pools that the next block's workers queue behind.
+    #[reth_concurrency::test]
+    fn dropped_handle_discards_queued_jobs() {
+        let provider_factory =
+            create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
+        let anchor_hash = reth_db_common::init::init_genesis(&provider_factory).unwrap();
+        let factory = reth_storage_overlay::OverlayStateProviderFactory::new(
+            provider_factory,
+            reth_storage_overlay::OverlayManager::<reth_ethereum_primitives::EthPrimitives>::default()
+                .overlay_builder(anchor_hash),
+        );
+        let runtime = reth_tasks::Runtime::test();
+
+        // Occupy both pools' blocking tasks so the workers start only after the handle is dropped.
+        let (release_tx, release_rx) = bounded::<()>(0);
+        for kind in [ProofWorkerKind::Storage, ProofWorkerKind::Account] {
+            let release_rx = release_rx.clone();
+            runtime.spawn_blocking_named(kind.task_name(), move || {
+                release_rx.recv().unwrap_err();
+            });
+        }
+
+        let proof_worker_handle = ProofWorkerHandle::new(
+            &runtime,
+            test_ctx(factory.clone()),
+            ProofWorkerCounts::new(1, 1),
+            #[cfg(feature = "metrics")]
+            Default::default(),
+        );
+        let targets = MultiProofTargetsV2 {
+            account_targets: vec![ProofV2Target::new(B256::ZERO)],
+            storage_targets: (0..8u8)
+                .map(|byte| (B256::repeat_byte(byte), vec![ProofV2Target::new(B256::ZERO)]))
+                .collect(),
+        };
+        assert_eq!(proof_worker_handle.dispatch(targets).unwrap(), 9);
+
+        let results = proof_worker_handle.results().clone();
+        drop(proof_worker_handle);
+        drop(release_tx);
+
+        assert_eq!(
+            results.recv_timeout(Duration::from_secs(30)).unwrap_err(),
+            RecvTimeoutError::Disconnected
+        );
+        drop(factory);
     }
 }

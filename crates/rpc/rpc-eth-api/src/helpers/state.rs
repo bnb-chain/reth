@@ -186,9 +186,8 @@ pub trait EthState: LoadState + SpawnBlocking {
             self.spawn_blocking_io_with_state(block_id, move |_, state| {
                 let _permit = permit;
                 let storage_keys = keys.iter().map(|key| key.as_b256()).collect::<Vec<_>>();
-                let proof = state
-                    .proof(Default::default(), address, &storage_keys)
-                    .map_err(Self::Error::from_eth_err)?;
+                let proof =
+                    state.proof(address, &storage_keys).map_err(Self::Error::from_eth_err)?;
                 Ok(proof.into_eip1186_response_with(keys, true))
             })
             .await
@@ -533,6 +532,9 @@ pub trait LoadState:
     /// nonce in the pool + 1
     ///
     /// The provided request must have a from address set.
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until the lookup is done,
+    /// even if the returned future is dropped.
     fn next_available_nonce_for(
         &self,
         request: &RpcTxReq<Self::NetworkTypes>,
@@ -541,33 +543,42 @@ pub trait LoadState:
         Self: SpawnBlocking,
     {
         let address = request.as_ref().from;
-        self.spawn_blocking_io(move |this| {
-            let address = match address {
-                Some(address) => address,
-                None => return Err(SignError::NoAccount.into_eth_err()),
-            };
+        async move {
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
+            self.spawn_blocking_io(move |this| {
+                let _permit = permit;
+                let address = match address {
+                    Some(address) => address,
+                    None => return Err(SignError::NoAccount.into_eth_err()),
+                };
 
-            // first fetch the on chain nonce of the account
-            let mut next_nonce = this
-                .latest_state()?
-                .account_nonce(&address)
-                .map_err(Self::Error::from_eth_err)?
-                .unwrap_or_default();
+                // first fetch the on chain nonce of the account
+                let mut next_nonce = this
+                    .latest_state()?
+                    .account_nonce(&address)
+                    .map_err(Self::Error::from_eth_err)?
+                    .unwrap_or_default();
 
-            // Retrieve the highest consecutive transaction for the sender from the transaction pool
-            if let Some(highest_tx) =
-                this.pool().get_highest_consecutive_transaction_by_sender(address, next_nonce)
-            {
-                // Return the nonce of the highest consecutive transaction + 1
-                next_nonce = highest_tx.nonce().checked_add(1).ok_or_else(|| {
-                    Self::Error::from(EthApiError::InvalidTransaction(
-                        RpcInvalidTransactionError::NonceMaxValue,
-                    ))
-                })?;
-            }
+                // Retrieve the highest consecutive transaction for the sender from the transaction
+                // pool
+                if let Some(highest_tx) =
+                    this.pool().get_highest_consecutive_transaction_by_sender(address, next_nonce)
+                {
+                    // Return the nonce of the highest consecutive transaction + 1
+                    next_nonce = highest_tx.nonce().checked_add(1).ok_or_else(|| {
+                        Self::Error::from(EthApiError::InvalidTransaction(
+                            RpcInvalidTransactionError::NonceMaxValue,
+                        ))
+                    })?;
+                }
 
-            Ok(next_nonce)
-        })
+                Ok(next_nonce)
+            })
+            .await
+        }
     }
 
     /// Returns the number of transactions sent from an address at the given block identifier.
@@ -584,38 +595,50 @@ pub trait LoadState:
     {
         let at = block_id.unwrap_or_default();
         self.spawn_blocking_io_with_state(at, move |this, state| {
-            // first fetch the on chain nonce of the account
-            let on_chain_account_nonce = state
-                .account_nonce(&address)
-                .map_err(Self::Error::from_eth_err)?
-                .unwrap_or_default();
+            this.transaction_count_with_state(address, at, &state)
+        })
+    }
 
-            if at.is_pending() {
-                // for pending tag we need to find the highest nonce of txn in the pending state.
-                if let Some(highest_pool_tx) = this
-                    .pool()
-                    .get_highest_consecutive_transaction_by_sender(address, on_chain_account_nonce)
+    /// Returns the number of transactions sent from an address, given the state at `at`.
+    ///
+    /// If `at` is the pending tag, this accounts for the sender's pool transactions that follow
+    /// the account's nonce in `state` without a gap. Called by [`Self::transaction_count`] once
+    /// the state is open, so implementations can choose the state the nonce is read from.
+    fn transaction_count_with_state(
+        &self,
+        address: Address,
+        at: BlockId,
+        state: &StateProviderBox,
+    ) -> Result<U256, Self::Error> {
+        // first fetch the on chain nonce of the account
+        let on_chain_account_nonce =
+            state.account_nonce(&address).map_err(Self::Error::from_eth_err)?.unwrap_or_default();
+
+        if at.is_pending() {
+            // for pending tag we need to find the highest nonce of txn in the pending state.
+            if let Some(highest_pool_tx) = self
+                .pool()
+                .get_highest_consecutive_transaction_by_sender(address, on_chain_account_nonce)
+            {
                 {
-                    {
-                        // and the corresponding txcount is nonce + 1 of the highest tx in the pool
-                        // (on chain nonce is increased after tx)
-                        let next_tx_nonce =
-                            highest_pool_tx.nonce().checked_add(1).ok_or_else(|| {
-                                Self::Error::from(EthApiError::InvalidTransaction(
-                                    RpcInvalidTransactionError::NonceMaxValue,
-                                ))
-                            })?;
+                    // and the corresponding txcount is nonce + 1 of the highest tx in the pool
+                    // (on chain nonce is increased after tx)
+                    let next_tx_nonce =
+                        highest_pool_tx.nonce().checked_add(1).ok_or_else(|| {
+                            Self::Error::from(EthApiError::InvalidTransaction(
+                                RpcInvalidTransactionError::NonceMaxValue,
+                            ))
+                        })?;
 
-                        // guard against drifts in the pool
-                        let next_tx_nonce = on_chain_account_nonce.max(next_tx_nonce);
+                    // guard against drifts in the pool
+                    let next_tx_nonce = on_chain_account_nonce.max(next_tx_nonce);
 
-                        let tx_count = on_chain_account_nonce.max(next_tx_nonce);
-                        return Ok(U256::from(tx_count));
-                    }
+                    let tx_count = on_chain_account_nonce.max(next_tx_nonce);
+                    return Ok(U256::from(tx_count));
                 }
             }
-            Ok(U256::from(on_chain_account_nonce))
-        })
+        }
+        Ok(U256::from(on_chain_account_nonce))
     }
 
     /// Returns code of given account, at the given identifier.

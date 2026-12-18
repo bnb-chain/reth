@@ -5,12 +5,10 @@ use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction as _};
 use alloy_primitives::U256;
 use alloy_rpc_types_eth::{BlockId, Log};
 use alloy_rpc_types_mev::{
-    BundleItem, Inclusion, MevSendBundle, Privacy, RefundConfig, SimBundleLogs, SimBundleOverrides,
-    SimBundleResponse, Validity,
+    BundleItem, Inclusion, MevSendBundle, SimBundleLogs, SimBundleOverrides, SimBundleResponse,
 };
 use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
-use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_primitives_traits::Recovered;
 use reth_rpc_api::MevSimApiServer;
@@ -23,7 +21,7 @@ use reth_rpc_eth_types::{
 };
 use reth_storage_api::ProviderTx;
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
-use reth_transaction_pool::{PoolPooledTx, PoolTransaction, TransactionPool};
+use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use std::{sync::Arc, time::Duration};
 use tracing::trace;
 
@@ -34,10 +32,10 @@ const MAX_NESTED_BUNDLE_DEPTH: usize = 5;
 const MAX_BUNDLE_BODY_SIZE: usize = 50;
 
 /// Default simulation timeout
-const DEFAULT_SIM_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_SIM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum simulation timeout
-const MAX_SIM_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_SIM_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum payout cost
 const SBUNDLE_PAYOUT_MAX_COST: u64 = 30_000;
@@ -51,14 +49,12 @@ pub struct FlattenedBundleItem<T> {
     pub can_revert: bool,
     /// Item-level inclusion constraints
     pub inclusion: Inclusion,
-    /// Optional validity constraints for the bundle item
-    pub validity: Option<Validity>,
-    /// Optional privacy settings for the bundle item
-    pub privacy: Option<Privacy>,
     /// Optional refund percent for the bundle item
     pub refund_percent: Option<u64>,
-    /// Optional refund configs for the bundle item
-    pub refund_configs: Option<Vec<RefundConfig>>,
+    /// Number of refund payouts for the bundle item, used when `refund_percent` is set.
+    ///
+    /// Without refund configs the refund is a single payout to the transaction signer.
+    pub refund_payouts: usize,
 }
 
 /// `Eth` sim bundle implementation.
@@ -148,7 +144,7 @@ where
     /// Flattens a potentially nested bundle into a list of individual transactions in a
     /// `FlattenedBundleItem` with their associated metadata. This handles recursive bundle
     /// processing up to `MAX_NESTED_BUNDLE_DEPTH` and `MAX_BUNDLE_BODY_SIZE`, preserving
-    /// inclusion, validity and privacy settings from parent bundles.
+    /// inclusion and refund settings from parent bundles.
     fn parse_and_flatten_bundle(
         &self,
         request: &MevSendBundle,
@@ -167,10 +163,11 @@ where
                 return Err(EthApiError::InvalidParams(EthSimBundleError::MaxDepth.to_string()));
             }
 
-            // Determine inclusion, validity, and privacy
+            // Determine inclusion and validity
             let inclusion = &current_bundle.inclusion;
             let validity = &current_bundle.validity;
-            let privacy = &current_bundle.privacy;
+            let refund_payouts =
+                validity.as_ref().and_then(|v| v.refund_config.as_ref()).map_or(1, Vec::len);
 
             // Validate inclusion parameters
             let block_number = inclusion.block_number();
@@ -229,9 +226,7 @@ where
             while idx < body.len() {
                 match &body[idx] {
                     BundleItem::Tx { tx, can_revert } => {
-                        let recovered_tx = self
-                            .eth_api()
-                            .recover_raw_transaction::<PoolPooledTx<Eth::Pool>>(tx)?;
+                        let recovered_tx = self.eth_api().recover_raw_pooled_transaction(tx)?;
                         let tx = recovered_tx.map(
                             <Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus,
                         );
@@ -242,18 +237,14 @@ where
                                     (refund.body_idx as usize == idx).then_some(refund.percent)
                                 })
                             });
-                        let refund_configs =
-                            validity.as_ref().and_then(|v| v.refund_config.clone());
 
-                        // Create FlattenedBundleItem with current inclusion, validity, and privacy
+                        // Create FlattenedBundleItem with current inclusion and refund settings
                         let flattened_item = FlattenedBundleItem {
                             tx,
                             can_revert: *can_revert,
                             inclusion: inclusion.clone(),
-                            validity: validity.clone(),
-                            privacy: privacy.clone(),
                             refund_percent,
-                            refund_configs,
+                            refund_payouts,
                         };
 
                         items.push(flattened_item);
@@ -311,17 +302,8 @@ where
         // environment of the next block, see
         // <https://github.com/flashbots/builder/blob/main/internal/ethapi/sbundle_api.go>
         let parent_header = parent.clone_sealed_header();
-        let mut evm_env = {
-            let attributes = self
-                .eth_api()
-                .pending_env_builder()
-                .pending_env_attributes(&parent_header, Some(&block_overrides))?;
-            self.eth_api()
-                .evm_config()
-                .next_evm_env(&parent_header, &attributes)
-                .map_err(RethError::other)
-                .map_err(EthApiError::from_eth_err)?
-        };
+        let mut evm_env =
+            self.eth_api().next_evm_env_with_overrides(&parent_header, Some(&block_overrides))?;
 
         let permit = self
             .eth_api()
@@ -344,7 +326,7 @@ where
                 let simulated_block_timestamp =
                     evm_env.block_env().timestamp.saturating_to::<u64>();
                 let coinbase = evm_env.block_env().beneficiary;
-                let basefee = evm_env.block_base_fee();
+                let basefee = evm_env.block_env().basefee;
 
                 let initial_coinbase_balance = db
                     .get_account(&coinbase)
@@ -455,17 +437,14 @@ where
                 // After processing all transactions, process refunds
                 for item in &flattened_bundle {
                     if let Some(refund_percent) = item.refund_percent {
-                        let refund_configs = item.refund_configs.clone().unwrap_or_else(|| {
-                            vec![RefundConfig { address: item.tx.signer(), percent: 100 }]
-                        });
-
-                        // Calculate payout transaction fee
-                        let payout_tx_fee = U256::from(basefee) *
-                            U256::from(SBUNDLE_PAYOUT_MAX_COST) *
-                            U256::from(refund_configs.len() as u64);
+                        // Saturates so a huge base fee override fails the profit check instead
+                        // of wrapping.
+                        let payout_tx_fee = basefee
+                            .saturating_mul(U256::from(SBUNDLE_PAYOUT_MAX_COST))
+                            .saturating_mul(U256::from(item.refund_payouts));
 
                         // Add gas used for payout transactions
-                        total_gas_used += SBUNDLE_PAYOUT_MAX_COST * refund_configs.len() as u64;
+                        total_gas_used += SBUNDLE_PAYOUT_MAX_COST * item.refund_payouts as u64;
 
                         // Calculate allocated refundable value (payout value)
                         let payout_value =
@@ -513,7 +492,6 @@ where
     }
 }
 
-#[async_trait::async_trait]
 impl<Eth> MevSimApiServer for EthSimBundle<Eth>
 where
     Eth: EthTransactions + LoadBlock + Call + 'static,
@@ -607,7 +585,7 @@ mod tests {
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{Address, Bytes, TxKind, B256};
     use alloy_rpc_types_eth::BlockOverrides;
-    use alloy_rpc_types_mev::{Inclusion, ProtocolVersion};
+    use alloy_rpc_types_mev::{Inclusion, ProtocolVersion, Refund, RefundConfig, Validity};
     use jsonrpsee::types::ErrorObjectOwned;
     use reth_chainspec::{ChainSpecBuilder, ChainSpecProvider};
     use reth_db_common::init::init_genesis;
@@ -993,5 +971,101 @@ mod tests {
         );
         let response = api(0).sim_bundle(bundle, SimBundleOverrides::default()).await.unwrap();
         assert_eq!(response.gas_used, 42_000);
+    }
+
+    /// Refunds charge one payout per refund config, or a single payout to the signer without one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sim_bundle_charges_payout_per_refund_config() {
+        let coinbase = Address::repeat_byte(0x11);
+        let mut rng = generators::rng();
+        let key = generate_key(&mut rng);
+        // Pays `value` to the coinbase, then sends a plain transfer.
+        let txs = |value: U256, max_fee_per_gas: u128| -> Vec<_> {
+            [(0, coinbase, value), (1, Address::random(), U256::ZERO)]
+                .into_iter()
+                .map(|(nonce, to, value)| {
+                    sign_tx_with_key_pair(
+                        key,
+                        reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                            chain_id: 1,
+                            nonce,
+                            gas_limit: 21_000,
+                            max_fee_per_gas,
+                            to: TxKind::Call(to),
+                            value,
+                            ..Default::default()
+                        }),
+                    )
+                })
+                .collect()
+        };
+        let coinbase_payment = U256::from(10u128.pow(17));
+        let bundle_txs = txs(coinbase_payment, INITIAL_BASE_FEE as u128);
+        let sender = bundle_txs[0].recover_signer().unwrap();
+
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .with_coinbase(coinbase)
+            .extend_accounts([(
+                sender,
+                GenesisAccount::default().with_balance(U256::from(u128::MAX)),
+            )]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthSimBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        for (refund_config, payouts) in [
+            (None, 1),
+            (
+                Some(vec![
+                    RefundConfig { address: Address::random(), percent: 50 },
+                    RefundConfig { address: Address::random(), percent: 50 },
+                ]),
+                2,
+            ),
+        ] {
+            let mut bundle =
+                create_test_bundle(bundle_txs.iter().map(|tx| tx.encoded_2718().into()).collect());
+            bundle.validity = Some(Validity {
+                refund: Some(vec![Refund { body_idx: 1, percent: 50 }]),
+                refund_config,
+            });
+
+            let response = api.sim_bundle(bundle, SimBundleOverrides::default()).await.unwrap();
+            assert_eq!(response.gas_used, 42_000 + SBUNDLE_PAYOUT_MAX_COST * payouts);
+            assert_eq!(response.refundable_value, coinbase_payment);
+        }
+
+        // The payout is charged at the base fee override as given: the refund covers it at
+        // `u64::MAX`, but not at this base fee.
+        let base_fee = U256::from(1u128 << 100);
+        let override_txs = txs(U256::from(10u128.pow(30)), base_fee.to::<u128>() * 2);
+        let mut bundle =
+            create_test_bundle(override_txs.iter().map(|tx| tx.encoded_2718().into()).collect());
+        bundle.validity = Some(Validity {
+            refund: Some(vec![Refund { body_idx: 1, percent: 50 }]),
+            refund_config: None,
+        });
+        let overrides = SimBundleOverrides {
+            block_overrides: BlockOverrides { base_fee: Some(base_fee), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(
+            api.sim_bundle(bundle, overrides).await.unwrap_err(),
+            ErrorObjectOwned::from(EthApiError::InvalidParams(
+                EthSimBundleError::NegativeProfit.to_string()
+            ))
+        );
     }
 }

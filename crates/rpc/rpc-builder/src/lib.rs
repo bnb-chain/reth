@@ -21,10 +21,11 @@
 
 use crate::{auth::AuthRpcModule, error::WsHttpSamePortError, metrics::RpcRequestMetrics};
 use alloy_network::{Ethereum, IntoWallet};
-use alloy_provider::{fillers::RecommendedFillers, Provider, ProviderBuilder};
+use alloy_provider::{fillers::RecommendedFillers, Provider, ProviderBuilder, WsConnect};
+use alloy_rpc_client::{ClientBuilder, RpcClient};
+use alloy_transport::Authorization;
 use core::marker::PhantomData;
 use error::{ConflictingModules, RpcError, ServerKind};
-use http::{header::AUTHORIZATION, HeaderMap};
 use jsonrpsee::{
     core::RegisterMethodError,
     server::{middleware::rpc::RpcServiceBuilder, AlreadyStoppedError, IdProvider, ServerHandle},
@@ -44,14 +45,17 @@ use reth_rpc::{
 use reth_rpc_api::servers::*;
 use reth_rpc_engine_api::RethEngineApi;
 use reth_rpc_eth_api::{
-    helpers::{pending_block::PendingEnvBuilder, Call, EthApiSpec, EthTransactions, TraceExt},
+    helpers::{
+        pending_block::PendingEnvBuilder, Call, EthApiSpec, EthBlocks, EthTransactions, TraceExt,
+    },
     node::RpcNodeCoreAdapter,
     EthApiServer, EthApiTypes, FullEthApiServer, FullEthApiTypes, RpcBlock, RpcConvert,
     RpcConverter, RpcHeader, RpcNodeCore, RpcReceipt, RpcTransaction, RpcTxReq,
 };
 use reth_rpc_eth_types::{receipt::EthReceiptConverter, EthConfig, EthSubscriptionIdProvider};
 use reth_rpc_layer::{
-    AuthLayer, Claims, CompressionLayer, DecompressionLayer, JwtAuthValidator, JwtSecret,
+    AuthClientLayer, AuthLayer, Claims, CompressionLayer, DecompressionLayer, JwtAuthValidator,
+    JwtSecret,
 };
 pub use reth_rpc_server_types::RethRpcModule;
 use reth_storage_api::{
@@ -690,14 +694,14 @@ where
         self
     }
 
-    /// Register Otterscan Namespace
+    /// Registers the Otterscan namespace using the eth block and receipt helpers.
     ///
     /// # Panics
     ///
     /// If called outside of the tokio runtime. See also [`Self::eth_api`]
     pub fn register_ots(&mut self) -> &mut Self
     where
-        EthApi: TraceExt + EthTransactions<Primitives = N>,
+        EthApi: TraceExt + EthTransactions<Primitives = N> + EthBlocks,
         reth_evm::EvmEnvFor<EthApi::Evm>: reth_rpc_eth_types::BlockOverridesExt,
     {
         let otterscan_api = self.otterscan_api();
@@ -959,6 +963,19 @@ where
         namespaces
             .iter()
             .map(|namespace| {
+                // `rpc` lists the namespaces of the transport it is built for, so it can't be
+                // cached in `self.modules`
+                if matches!(namespace, RethRpcModule::Rpc) {
+                    return RPCApi::new(
+                        namespaces
+                            .iter()
+                            .map(|module| (module.to_string(), "1.0".to_string()))
+                            .collect(),
+                    )
+                    .into_rpc()
+                    .into();
+                }
+
                 self.modules
                     .entry(namespace.clone())
                     .or_insert_with(|| match namespace.clone() {
@@ -1011,14 +1028,6 @@ where
                         )
                         .into_rpc()
                         .into(),
-                        RethRpcModule::Rpc => RPCApi::new(
-                            namespaces
-                                .iter()
-                                .map(|module| (module.to_string(), "1.0".to_string()))
-                                .collect(),
-                        )
-                        .into_rpc()
-                        .into(),
                         RethRpcModule::Ots => OtterscanApi::new(eth_api.clone()).into_rpc().into(),
                         RethRpcModule::Reth => RethApi::new(
                             self.provider.clone(),
@@ -1034,9 +1043,10 @@ where
                                 .into_rpc()
                                 .into()
                         }
-                        // these are implementation specific and need to be handled during
-                        // initialization and should be registered via extend_rpc_modules in the
-                        // nodebuilder rpc addon stack
+                        // `rpc` is built above, the others are implementation specific and need
+                        // to be handled during initialization and should be registered via
+                        // extend_rpc_modules in the nodebuilder rpc addon stack
+                        RethRpcModule::Rpc |
                         RethRpcModule::Flashbots |
                         RethRpcModule::Testing |
                         RethRpcModule::Other(_) => Default::default(),
@@ -1091,6 +1101,11 @@ pub struct RpcServerConfig<RpcMiddleware = Identity> {
     http_server_config: Option<ServerConfigBuilder>,
     /// Allowed CORS Domains for http
     http_cors_domains: Option<String>,
+    /// Allowed `Host` names for http.
+    ///
+    /// If `None`, a loopback server allows `localhost` and IP addresses, and any other server
+    /// allows any host.
+    http_vhosts: Option<String>,
     /// Address where to bind the http server to
     http_addr: Option<SocketAddr>,
     /// Control whether http responses should be compressed
@@ -1112,7 +1127,7 @@ pub struct RpcServerConfig<RpcMiddleware = Identity> {
     /// Address where to bind the ws server to
     ws_addr: Option<SocketAddr>,
     /// Configs for JSON-RPC IPC server
-    ipc_server_config: Option<IpcServerBuilder<Identity, Identity>>,
+    ipc_server_config: Option<IpcServerBuilder<Identity>>,
     /// The Endpoint where to launch the ipc server
     ipc_endpoint: Option<String>,
     /// JWT secret for authentication
@@ -1131,6 +1146,7 @@ impl Default for RpcServerConfig<Identity> {
         Self {
             http_server_config: None,
             http_cors_domains: None,
+            http_vhosts: None,
             http_addr: None,
             http_disable_compression: false,
             http_compression_algorithms: None,
@@ -1160,7 +1176,7 @@ impl RpcServerConfig {
     }
 
     /// Creates a new config with only ipc set
-    pub fn ipc(config: IpcServerBuilder<Identity, Identity>) -> Self {
+    pub fn ipc(config: IpcServerBuilder<Identity>) -> Self {
         Self::default().with_ipc(config)
     }
 
@@ -1187,7 +1203,7 @@ impl RpcServerConfig {
     ///
     /// Note: this always configures an [`EthSubscriptionIdProvider`] [`IdProvider`] for
     /// convenience. To set a custom [`IdProvider`], please use [`Self::with_id_provider`].
-    pub fn with_ipc(mut self, config: IpcServerBuilder<Identity, Identity>) -> Self {
+    pub fn with_ipc(mut self, config: IpcServerBuilder<Identity>) -> Self {
         self.ipc_server_config = Some(config.set_id_provider(EthSubscriptionIdProvider::default()));
         self
     }
@@ -1199,6 +1215,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
         RpcServerConfig {
             http_server_config: self.http_server_config,
             http_cors_domains: self.http_cors_domains,
+            http_vhosts: self.http_vhosts,
             http_addr: self.http_addr,
             http_disable_compression: self.http_disable_compression,
             http_compression_algorithms: self.http_compression_algorithms,
@@ -1235,6 +1252,17 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
     /// Configure the cors domains for HTTP
     pub fn with_http_cors(mut self, cors_domain: Option<String>) -> Self {
         self.http_cors_domains = cors_domain;
+        self
+    }
+
+    /// Configure the allowed `Host` names for HTTP requests, comma-separated. `*` allows any
+    /// host.
+    ///
+    /// IP addresses are always allowed. If `None`, a server on a loopback address allows
+    /// `localhost` too, and a server on any other address allows any host. This does not apply to
+    /// `WebSocket` upgrades.
+    pub fn with_http_vhosts(mut self, vhosts: Option<String>) -> Self {
+        self.http_vhosts = vhosts;
         self
     }
 
@@ -1365,6 +1393,14 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
         cors.as_deref().map(cors::create_cors_layer).transpose()
     }
 
+    /// Creates the `Host` validation layer unless any host is allowed on `addr`.
+    fn maybe_host_layer(
+        vhosts: Option<&str>,
+        addr: SocketAddr,
+    ) -> Result<Option<ValidateRequestHeaderLayer<cors::HostValidator>>, CorsDomainError> {
+        Ok(cors::HostValidator::new(vhosts, addr.ip())?.map(ValidateRequestHeaderLayer::custom))
+    }
+
     /// Creates the [`AuthLayer`] if any
     fn maybe_jwt_layer(jwt_secret: Option<JwtSecret>) -> Option<AuthLayer<JwtAuthValidator>> {
         jwt_secret.map(|secret| AuthLayer::new(JwtAuthValidator::new(secret)))
@@ -1476,6 +1512,10 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                 let server = ServerBuilder::new()
                     .set_http_middleware(
                         tower::ServiceBuilder::new()
+                            .option_layer(Self::maybe_host_layer(
+                                self.http_vhosts.as_deref(),
+                                http_socket_addr,
+                            )?)
                             .option_layer(Self::maybe_cors_layer(cors.clone())?)
                             .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                             .option_layer(Self::maybe_decompression_layer(
@@ -1573,6 +1613,10 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                 .set_config(config.http_only().build())
                 .set_http_middleware(
                     tower::ServiceBuilder::new()
+                        .option_layer(Self::maybe_host_layer(
+                            self.http_vhosts.as_deref(),
+                            http_socket_addr,
+                        )?)
                         .option_layer(Self::maybe_cors_layer(self.http_cors_domains.clone())?)
                         .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                         .option_layer(Self::maybe_decompression_layer(
@@ -2278,31 +2322,25 @@ impl RpcServerHandle {
     }
 
     /// Returns a http client connected to the server.
-    pub fn http_client(&self) -> Option<jsonrpsee::http_client::HttpClient> {
-        let url = self.http_url()?;
-
-        let client = if let Some(token) = self.bearer_token() {
-            jsonrpsee::http_client::HttpClientBuilder::default()
-                .set_headers(HeaderMap::from_iter([(AUTHORIZATION, token.parse().unwrap())]))
-                .build(url)
-        } else {
-            jsonrpsee::http_client::HttpClientBuilder::default().build(url)
+    ///
+    /// The client authenticates every request with a fresh JWT if the server has a secret.
+    pub fn http_client(&self) -> Option<RpcClient> {
+        let url = self.http_url()?.parse().expect("valid http url");
+        let client = match self.jwt_secret {
+            Some(secret) => ClientBuilder::default().layer(AuthClientLayer::new(secret)).http(url),
+            None => ClientBuilder::default().http(url),
         };
-
-        client.expect("failed to create http client").into()
+        Some(client)
     }
 
     /// Returns a ws client connected to the server.
-    pub async fn ws_client(&self) -> Option<jsonrpsee::ws_client::WsClient> {
-        let url = self.ws_url()?;
-        let mut builder = jsonrpsee::ws_client::WsClientBuilder::default();
-
+    pub async fn ws_client(&self) -> Option<RpcClient> {
+        let mut connect = WsConnect::new(self.ws_url()?);
         if let Some(token) = self.bearer_token() {
-            let headers = HeaderMap::from_iter([(AUTHORIZATION, token.parse().unwrap())]);
-            builder = builder.set_headers(headers);
+            connect = connect.with_auth(Authorization::raw(token));
         }
-
-        let client = builder.build(url).await.expect("failed to create ws client");
+        let client =
+            ClientBuilder::default().ws(connect).await.expect("failed to create ws client");
         Some(client)
     }
 
@@ -2553,7 +2591,7 @@ mod tests {
 
     fn create_test_module() -> RpcModule<()> {
         let mut module = RpcModule::new(());
-        module.register_method("anything", |_, _, _| "succeed").unwrap();
+        module.register_method("anything", |_, _| "succeed").unwrap();
         module
     }
 
@@ -2646,7 +2684,7 @@ mod tests {
 
         // Create another module
         let mut other_module = RpcModule::new(());
-        other_module.register_method("something", |_, _, _| "fails").unwrap();
+        other_module.register_method("something", |_, _| "fails").unwrap();
 
         // Rename the method
         modules.rename("anything", other_module).expect("rename failed");
@@ -2668,13 +2706,13 @@ mod tests {
             TransportRpcModules { http: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
-        other_module.register_method("something", |_, _, _| "fails").unwrap();
+        other_module.register_method("something", |_, _| "fails").unwrap();
 
         assert!(modules.replace_http(other_module.clone()).unwrap());
 
         assert!(modules.http.as_ref().unwrap().method("something").is_some());
 
-        other_module.register_method("anything", |_, _, _| "fails").unwrap();
+        other_module.register_method("anything", |_, _| "fails").unwrap();
         assert!(modules.replace_http(other_module.clone()).unwrap());
 
         assert!(modules.http.as_ref().unwrap().method("anything").is_some());
@@ -2685,13 +2723,13 @@ mod tests {
             TransportRpcModules { ipc: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
-        other_module.register_method("something", |_, _, _| "fails").unwrap();
+        other_module.register_method("something", |_, _| "fails").unwrap();
 
         assert!(modules.replace_ipc(other_module.clone()).unwrap());
 
         assert!(modules.ipc.as_ref().unwrap().method("something").is_some());
 
-        other_module.register_method("anything", |_, _, _| "fails").unwrap();
+        other_module.register_method("anything", |_, _| "fails").unwrap();
         assert!(modules.replace_ipc(other_module.clone()).unwrap());
 
         assert!(modules.ipc.as_ref().unwrap().method("anything").is_some());
@@ -2702,13 +2740,13 @@ mod tests {
             TransportRpcModules { ws: Some(create_test_module()), ..Default::default() };
 
         let mut other_module = RpcModule::new(());
-        other_module.register_method("something", |_, _, _| "fails").unwrap();
+        other_module.register_method("something", |_, _| "fails").unwrap();
 
         assert!(modules.replace_ws(other_module.clone()).unwrap());
 
         assert!(modules.ws.as_ref().unwrap().method("something").is_some());
 
-        other_module.register_method("anything", |_, _, _| "fails").unwrap();
+        other_module.register_method("anything", |_, _| "fails").unwrap();
         assert!(modules.replace_ws(other_module.clone()).unwrap());
 
         assert!(modules.ws.as_ref().unwrap().method("anything").is_some());
@@ -2723,7 +2761,7 @@ mod tests {
             ..Default::default()
         };
         let mut other_module = RpcModule::new(());
-        other_module.register_method("something", |_, _, _| "fails").unwrap();
+        other_module.register_method("something", |_, _| "fails").unwrap();
 
         assert!(modules.replace_configured(other_module).unwrap());
 
@@ -2746,11 +2784,11 @@ mod tests {
 
         // Create HTTP module with an existing method (to test "replace")
         let mut http_module = RpcModule::new(());
-        http_module.register_method("eth_existing", |_, _, _| "original").unwrap();
+        http_module.register_method("eth_existing", |_, _| "original").unwrap();
 
         // Create WS module with the same existing method
         let mut ws_module = RpcModule::new(());
-        ws_module.register_method("eth_existing", |_, _, _| "original").unwrap();
+        ws_module.register_method("eth_existing", |_, _| "original").unwrap();
 
         // Create IPC module (empty, to ensure no changes)
         let ipc_module = RpcModule::new(());
@@ -2765,8 +2803,8 @@ mod tests {
 
         // Create new methods: one to replace an existing method, one to add a new one
         let mut new_module = RpcModule::new(());
-        new_module.register_method("eth_existing", |_, _, _| "replaced").unwrap(); // Replace
-        new_module.register_method("eth_new", |_, _, _| "added").unwrap(); // Add
+        new_module.register_method("eth_existing", |_, _| "replaced").unwrap(); // Replace
+        new_module.register_method("eth_new", |_, _| "added").unwrap(); // Add
         let new_methods: Methods = new_module.into();
 
         // Call the function for RethRpcModule::Eth
@@ -2804,7 +2842,7 @@ mod tests {
         let result = modules.merge_if_module_configured_with(RethRpcModule::Eth, || {
             closure_called = true;
             let mut methods = RpcModule::new(());
-            methods.register_method("eth_test", |_, _, _| "test").unwrap();
+            methods.register_method("eth_test", |_, _| "test").unwrap();
             methods.into()
         });
 

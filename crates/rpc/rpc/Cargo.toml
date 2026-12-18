@@ -26,10 +26,10 @@ reth-chain-state.workspace = true
 reth-transaction-pool.workspace = true
 reth-network-api.workspace = true
 reth-rpc-engine-api.workspace = true
-evm2.workspace = true
+evm2 = { workspace = true, features = ["block"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-rpc-convert.workspace = true
-evm2-inspectors = { workspace = true, features = ["std"] }
+evm2-inspectors = { workspace = true, features = ["serde", "std"] }
 reth-network-peers = { workspace = true, features = ["secp256k1"] }
 reth-evm = { workspace = true, features = ["witness"] }
 reth-evm-ethereum = { workspace = true, features = ["std"] }
@@ -67,7 +67,7 @@ alloy-serde.workspace = true
 
 # rpc
 jsonrpsee.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 jsonrpsee-types.workspace = true
 
 # async
@@ -87,20 +87,21 @@ sha2.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
 itertools.workspace = true
-humantime = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-testing-utils.workspace = true
 reth-ethereum-primitives.workspace = true
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
-reth-storage-overlay.workspace = true
 
 rand.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
-jsonrpsee = { workspace = true, features = ["client"] }
+jsonrpsee = { workspace = true, features = ["server"] }
 
 [features]
 jemalloc = [
@@ -120,7 +121,7 @@ asm-keccak = [
     "reth-evm-ethereum/asm-keccak",
 ]
 js-tracer = [
-    "dep:humantime",
+    "dep:jiff",
     "evm2-inspectors/js-tracer",
     "reth-rpc-eth-types/js-tracer",
     "reth-rpc-eth-api/js-tracer",
@@ -135,4 +136,6 @@ account-ext = [
     "evm2/account-ext",
     "reth-execution-types/account-ext",
     "reth-trie-common/account-ext",
+    "alloy-rpc-types-trace/account-ext",
+    "evm2-inspectors/account-ext",
 ]

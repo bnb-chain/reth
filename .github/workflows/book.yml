@@ -12,7 +12,7 @@ on:
 
 env:
   RUSTC_WRAPPER: "sccache"
-  PINNED_NIGHTLY: nightly-2026-07-23
+  PINNED_NIGHTLY: nightly-2026-11-18
 
 permissions:
   contents: read

@@ -58,13 +58,19 @@ mod sparse_trie;
 use self::sparse_trie::{SparseTrieCacheTask, SparseTrieTaskMetrics};
 use crate::tree::{metrics::BlockValidationMetrics, EngineApiTreeState, ExecutionEnv, TreeConfig};
 use alloy_primitives::{map::B256Map, B256};
-use crossbeam_channel::Receiver as CrossbeamReceiver;
 use reth_chain_state::{ExecutedBlock, PreservedSparseTrie, SparseTrieWithStorageRoots};
+use reth_concurrency::sync::{
+    channel::{
+        self,
+        mpsc::{self, RecvTimeoutError},
+        Receiver,
+    },
+    thread,
+    time::FastInstant as Instant,
+};
 use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;
-use reth_primitives_traits::{
-    AlloyBlockHeader, FastInstant as Instant, NodePrimitives, RecoveredBlock, SealedHeader,
-};
+use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives, RecoveredBlock, SealedHeader};
 use reth_provider::{
     BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory,
     DatabaseProviderROFactory, HashedPostStateProvider, ProviderError, PruneCheckpointReader,
@@ -91,14 +97,7 @@ pub use reth_trie_parallel::{
 use reth_trie_sparse::{
     ArenaParallelSparseTrie, RevealableSparseTrie, SparseStateTrie, TrieNodeEpoch,
 };
-use std::{
-    fmt,
-    sync::{
-        mpsc::{self, RecvTimeoutError},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{fmt, sync::Arc, time::Duration};
 use tracing::{debug, debug_span, instrument, warn, Span};
 
 /// Handle to a [`HashedPostState`] computed on a background thread.
@@ -582,7 +581,7 @@ impl DefaultStateRootStrategy {
             config,
             pending_sparse_trie_prune_blocks,
         } = options;
-        let (updates_tx, from_multi_proof) = crossbeam_channel::unbounded();
+        let (updates_tx, from_multi_proof) = channel::unbounded();
         let (cancel_guard, cancel_rx) = StateRootTaskCancelGuard::channel();
         let diagnostics = RootTaskDiagnostics::for_block(
             origin,
@@ -657,8 +656,8 @@ impl DefaultStateRootStrategy {
         configure_reused_factory: impl FnOnce(F, B256, B256Map<B256>) -> F + Send + 'static,
         state_root_tx: mpsc::Sender<Result<StateRootComputeOutcome, StateRootTaskError>>,
         hashed_state_tx: mpsc::Sender<Arc<HashedPostState>>,
-        from_multi_proof: CrossbeamReceiver<StateRootMessage>,
-        cancel_rx: CrossbeamReceiver<()>,
+        from_multi_proof: Receiver<StateRootMessage>,
+        cancel_rx: Receiver<()>,
         options: SparseTrieTaskOptions<N>,
     ) where
         N: NodePrimitives,
@@ -727,7 +726,7 @@ impl DefaultStateRootStrategy {
                         }
                         Err(trie) => pending = Some(trie),
                     }
-                    if !matches!(cancel_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)) {
+                    if !matches!(cancel_rx.try_recv(), Err(channel::TryRecvError::Empty)) {
                         executor.spawn_drop(pending);
                         diagnostics.returned(RootTaskResult::Cancelled);
                         let _ = state_root_tx.send(Err(StateRootTaskError::Canceled));
@@ -1538,7 +1537,7 @@ where
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -1552,6 +1551,7 @@ mod tests {
     use rand::Rng;
     use reth_chain_state::test_utils::TestBlockBuilder;
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::sync::{channel, thread};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::EthPrimitives;
     use reth_evm::OnStateHook;
@@ -1616,7 +1616,7 @@ mod tests {
         assert_eq!(DefaultStateRootStrategy::proof_worker_count(1, Some(0), None, None), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn finish_publishes_only_accepted_sparse_trie() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1658,7 +1658,7 @@ mod tests {
                     overlay_manager: overlay_manager.clone(),
                     handle: StateRootHandle::new(
                         B256::ZERO,
-                        crossbeam_channel::unbounded().0,
+                        channel::unbounded().0,
                         StateRootTaskCancelGuard::channel().0,
                         result_rx,
                         mpsc::channel().1,
@@ -1695,7 +1695,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn failed_parent_trie_closes_handoff_without_publishing() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -1733,7 +1733,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn external_handoff_is_nonblocking_root_checked_and_single_consumer() {
         let (tx, rx) = mpsc::channel();
         let mut cache = PayloadBuilderTrieCache { receiver: rx, pending: None };
@@ -1751,7 +1751,7 @@ mod tests {
         assert!(preserved.try_into_ready().unwrap().into_trie_for(block).unwrap().is_some());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pending_external_handoff_cancels_without_waiting_for_parent_completion() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis = init_genesis(&factory).unwrap();
@@ -1782,7 +1782,7 @@ mod tests {
         drop(completer);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pending_external_handoff_timeout_falls_back_to_normal_proof_path() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis = init_genesis(&factory).unwrap();
@@ -1844,12 +1844,12 @@ mod tests {
         drop(completer);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn publication_does_not_wait_for_worker() {
         let (pending_trie_tx, pending_trie_rx) = mpsc::channel();
         let overlay_manager = OverlayManager::<EthPrimitives>::default();
         let (done_tx, done_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = thread::spawn(move || {
             publish_sparse_trie(&pending_trie_rx, &overlay_manager, B256::ZERO, B256::ZERO);
             assert!(overlay_manager.take_sparse_trie().is_none());
             done_tx.send(()).unwrap();
@@ -1860,7 +1860,7 @@ mod tests {
         result.expect("publication should not wait for the root task");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn dropped_root_receiver_still_completes_pending_trie() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -2008,7 +2008,7 @@ mod tests {
         updates
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn import_completes_while_isolated_miner_update_stream_stays_open() {
         let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
         let genesis_hash = init_genesis(&factory).unwrap();
@@ -2016,10 +2016,12 @@ mod tests {
         let miner_runtime = reth_tasks::Runtime::test();
         let import_runtime = reth_tasks::Runtime::test();
         let miner_overlay = OverlayManager::<EthPrimitives>::new_with_diagnostic_origin(
+            reth_chain_state::InMemoryState::read_only(),
             miner_runtime.state_trie_overlay_worker_pool(),
             "miner",
         );
         let import_overlay = OverlayManager::<EthPrimitives>::new_with_diagnostic_origin(
+            reth_chain_state::InMemoryState::read_only(),
             import_runtime.state_trie_overlay_worker_pool(),
             "import",
         );
@@ -2074,7 +2076,7 @@ mod tests {
         assert!(result.expect("import was blocked behind the miner").is_ok());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn payload_builder_trie_matches_serial_root_and_can_be_reused() {
         reth_tracing::init_test_tracing();
 
@@ -2134,7 +2136,6 @@ mod tests {
             10,
             config.invalid_header_hit_eviction_threshold(),
             alloy_eips::BlockNumHash::new(0, genesis_hash),
-            crate::engine::EngineApiKind::Ethereum,
             overlay_manager.clone(),
         );
         let mut root_from_regular = state_root(accumulated_state.clone());

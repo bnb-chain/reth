@@ -57,8 +57,11 @@ tokio.workspace = true
 # misc
 auto_impl.workspace = true
 dyn-clone.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [features]
 jemalloc = ["reth-trie-common/jemalloc"]
@@ -69,7 +72,6 @@ asm-keccak = [
     "reth-evm/asm-keccak",
 ]
 js-tracer = ["evm2-inspectors/js-tracer", "reth-rpc-eth-types/js-tracer"]
-client = ["jsonrpsee/client", "jsonrpsee/async-client"]
 account-ext = [
     "alloy-rpc-types-eth/account-ext",
     "reth-primitives-traits/account-ext",
@@ -77,4 +79,5 @@ account-ext = [
     "evm2/account-ext",
     "reth-execution-types/account-ext",
     "reth-trie-common/account-ext",
+    "evm2-inspectors/account-ext",
 ]

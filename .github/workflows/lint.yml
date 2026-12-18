@@ -9,12 +9,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTC_WRAPPER: "sccache"
-  # Pinned so a new nightly cannot turn CI red without a code change. The 2026-08-11 nightly began
-  # linting inside external macro expansions, firing `redundant_field_names` on every
-  # `derive_more::Constructor` struct and `double_must_use` on every jsonrpsee `rpc()` trait — code
-  # that cannot be fixed at the call site. Bump deliberately, fixing the new findings in the same
-  # change. `book.yml` pins its nightly the same way.
-  PINNED_NIGHTLY: nightly-2026-07-23
+  # Match the nightly used by upstream Reth v2.12.1.
+  PINNED_NIGHTLY: nightly-2026-11-18
 
 permissions: {}
 
@@ -177,7 +173,7 @@ jobs:
       - run: .github/scripts/install_llvm.sh ubuntu
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: "1.96" # MSRV
+          toolchain: "1.100" # MSRV
       - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:

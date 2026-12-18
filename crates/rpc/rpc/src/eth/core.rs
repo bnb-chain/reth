@@ -549,18 +549,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Block, BlockBody, Header};
+    use alloy_consensus::{Block, BlockBody, Header, TxLegacy};
     use alloy_eips::{
-        eip4844::DATA_GAS_PER_BLOB, eip7702::Authorization, BlockId, BlockNumberOrTag,
+        eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
+        eip4844::DATA_GAS_PER_BLOB,
+        eip7702::Authorization,
+        BlockId, BlockNumberOrTag,
     };
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_network::TransactionBuilder;
-    use alloy_primitives::{Address, Bytes, Signature, B256, U256, U64};
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256, U64};
     use alloy_rpc_types::FeeHistory;
     use alloy_rpc_types_eth::{
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
-        BlockOverrides, Bundle, TransactionRequest,
+        AccessListResult, BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
     use evm2::{evm::CacheDB, AccountInfo};
@@ -568,7 +571,8 @@ mod tests {
     use rand::Rng;
     use reth_chain_state::CanonStateSubscriptions;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec};
-    use reth_db_common::init::init_genesis;
+    use reth_db_api::{tables, transaction::DbTxMut};
+    use reth_db_common::init::{init_genesis, init_genesis_with_settings};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::{ConfigureEvm, EvmEnvFor, TxEnvFor};
     use reth_evm_ethereum::EthEvmConfig;
@@ -582,23 +586,33 @@ mod tests {
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
             NoopProvider,
         },
-        PruneCheckpointReader, StageCheckpointReader,
+        BlockWriter, ExecutionOutcome, PruneCheckpointReader, StageCheckpointReader,
+        StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
-        helpers::{Call, EthBlocks, EthCall, EthTransactions, LoadPendingBlock, SpawnBlocking},
+        helpers::{
+            Call, EthBlocks, EthCall, EthTransactions, GetBlockAccessList, LoadPendingBlock,
+            SpawnBlocking,
+        },
         node::RpcNodeCoreAdapter,
         EthApiServer,
     };
-    use reth_rpc_eth_types::{receipt::EthReceiptConverter, EthConfig, RpcInvalidTransactionError};
-    use reth_rpc_server_types::constants::DEFAULT_MAX_CALL_MANY_CALLS;
+    use reth_rpc_eth_types::{
+        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, GasPriceOracleConfig,
+        RpcInvalidTransactionError,
+    };
+    use reth_rpc_server_types::constants::{
+        gas_oracle::MAX_REWARD_PERCENTILE_COUNT, DEFAULT_MAX_CALL_MANY_CALLS,
+    };
     use reth_storage_api::{
         BalProvider, BlockReaderIdExt, NodePrimitivesProvider, StateProviderFactory,
+        StorageSettings, TransactionsProvider,
     };
     use reth_tasks::cancel::{is_cancelled, CancelOnDrop};
-    use reth_testing_utils::generators;
+    use reth_testing_utils::generators::{self, random_block, random_receipt, BlockParams};
     use reth_transaction_pool::test_utils::{testing_pool, MockTransaction, TestPool};
-    use std::time::{Duration, Instant};
+    use std::{collections::BTreeMap, time::Duration};
 
     type FakeEthApi<P = MockEthProvider> = EthApi<
         RpcNodeCoreAdapter<P, TestPool, NoopNetwork, EthEvmConfig>,
@@ -635,14 +649,18 @@ mod tests {
 
     #[tokio::test]
     async fn finalized_rpc_validates_threshold_with_readable_headers() {
-        use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
+        use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock, NewCanonicalChain};
         use reth_primitives_traits::{RecoveredBlock, SealedHeader};
         use reth_provider::{
-            providers::BlockchainProvider, test_utils::create_test_provider_factory,
+            providers::BlockchainProvider,
+            test_utils::create_test_provider_factory_with_in_memory_state_writer,
         };
         use std::sync::Arc;
 
-        let factory = create_test_provider_factory();
+        let (factory, writer) = create_test_provider_factory_with_in_memory_state_writer(
+            reth_chainspec::MAINNET.clone(),
+        );
+        reth_db_common::init::init_genesis(&factory).unwrap();
         let mut blocks: Vec<ExecutedBlock> = Vec::new();
         let mut parent_hash = B256::ZERO;
         for number in 0..=5 {
@@ -661,13 +679,15 @@ mod tests {
                 ..Default::default()
             });
         }
-        let latest = SealedHeader::seal_slow(blocks[5].recovered_block.header().clone());
         let finalized = SealedHeader::seal_slow(blocks[0].recovered_block.header().clone());
-        let provider = BlockchainProvider::with_latest(factory, latest).unwrap();
-        provider
-            .canonical_in_memory_state()
-            .update_chain(NewCanonicalChain::Commit { new: blocks });
-        provider.canonical_in_memory_state().set_finalized(finalized);
+        let mut writer =
+            CanonicalInMemoryStateWriter::new(factory.chain_info_headers().unwrap(), writer);
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            writer.canonical_in_memory_state().clone(),
+        );
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks });
+        writer.set_finalized(finalized);
         for tag in [BlockNumberOrTag::Latest, BlockNumberOrTag::Finalized] {
             assert!(provider.sealed_header_by_id(tag.into()).unwrap().is_some());
         }
@@ -780,19 +800,17 @@ mod tests {
         .build()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn blocking_task_observes_dropped_request() {
         let api = build_test_eth_api(MockEthProvider::default());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
 
+        let (release, wait) = reth_concurrency::sync::mpsc::channel();
         let request = api.spawn_blocking_io(move |_| {
-            let _ = started_tx.send(());
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !is_cancelled() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let _ = cancelled_tx.send(is_cancelled());
+            started_tx.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancelled_tx.send(is_cancelled()).unwrap();
             Ok(())
         });
         // drop the request while its blocking task is running
@@ -801,6 +819,7 @@ mod tests {
             _ = started_rx => {}
         }
 
+        release.send(()).unwrap();
         assert!(cancelled_rx.await.unwrap());
     }
 
@@ -896,8 +915,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_eth_api_settings() {
+        use evm2_inspectors::tracing::{TraceLimitBehavior, TraceLimits};
         use reth_rpc_eth_api::{
-            helpers::{Call, EthState, EthTransactions, LoadPendingBlock},
+            helpers::{Call, EthState, EthTransactions, LoadPendingBlock, Trace},
             EthApiTypes,
         };
         use reth_rpc_eth_types::{builder::config::PendingBlockKind, EthApiSettings};
@@ -914,6 +934,8 @@ mod tests {
             assert_eq!(actual.cache_computed_bals, expected.cache_computed_bals);
             assert_eq!(actual.gas_cap, expected.gas_cap);
             assert_eq!(actual.max_simulate_blocks, expected.max_simulate_blocks);
+            assert_eq!(actual.max_trace_bytes, expected.max_trace_bytes);
+            assert_eq!(actual.max_response_size, expected.max_response_size);
             assert_eq!(
                 actual.compute_state_root_for_eth_simulate,
                 expected.compute_state_root_for_eth_simulate
@@ -943,6 +965,8 @@ mod tests {
             cache_computed_bals: true,
             gas_cap: 123_456,
             max_simulate_blocks: 7,
+            max_trace_bytes: Some(4096),
+            max_response_size: Some(8192),
             compute_state_root_for_eth_simulate: true,
             eth_proof_window: 42,
             pending_block_kind: PendingBlockKind::Empty,
@@ -966,6 +990,8 @@ mod tests {
         .max_blocking_io_requests(expected.max_blocking_io_requests)
         .gas_cap(expected.gas_cap.into())
         .max_simulate_blocks(expected.max_simulate_blocks)
+        .max_trace_bytes(expected.max_trace_bytes)
+        .max_response_size(expected.max_response_size)
         .compute_state_root_for_eth_simulate(expected.compute_state_root_for_eth_simulate)
         .eth_proof_window(expected.eth_proof_window)
         .pending_block_kind(expected.pending_block_kind)
@@ -981,6 +1007,12 @@ mod tests {
         );
         assert_eq!(Call::call_gas_limit(&api), expected.gas_cap);
         assert_eq!(Call::max_simulate_blocks(&api), expected.max_simulate_blocks);
+        assert_eq!(
+            Trace::trace_limits(&api),
+            TraceLimits::default()
+                .set_max_recorded_bytes(expected.max_trace_bytes)
+                .set_behavior(TraceLimitBehavior::Halt)
+        );
         assert_eq!(
             Call::compute_state_root_for_eth_simulate(&api),
             expected.compute_state_root_for_eth_simulate
@@ -1127,7 +1159,7 @@ mod tests {
             &eth_api,
             U64::from(newest_block + 1),
             newest_block.into(),
-            Some(vec![10.0]),
+            Some(vec![10.0].into()),
         )
         .await;
 
@@ -1150,7 +1182,7 @@ mod tests {
             &eth_api,
             U64::from(1),
             (newest_block + 1000).into(),
-            Some(vec![10.0]),
+            Some(vec![10.0].into()),
         )
         .await;
 
@@ -1168,7 +1200,10 @@ mod tests {
         }];
 
         let response = <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::call_many(
-            &eth_api, bundles, None, None,
+            &eth_api,
+            bundles.into(),
+            None,
+            None,
         )
         .await;
 
@@ -1193,7 +1228,10 @@ mod tests {
         }];
 
         let response = <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::call_many(
-            &eth_api, bundles, None, None,
+            &eth_api,
+            bundles.into(),
+            None,
+            None,
         )
         .await;
 
@@ -1246,7 +1284,11 @@ mod tests {
             2
         );
         assert_eq!(
-            trace_api.trace_call_many(trace_calls(transfers(2)), None).await.unwrap().len(),
+            trace_api
+                .trace_call_many(trace_calls(transfers(2)), None, Default::default())
+                .await
+                .unwrap()
+                .len(),
             2
         );
         assert_eq!(
@@ -1266,7 +1308,7 @@ mod tests {
             );
             assert_eq!(
                 trace_api
-                    .trace_call_many(trace_calls(calls.clone()), None)
+                    .trace_call_many(trace_calls(calls.clone()), None, Default::default())
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -1293,7 +1335,7 @@ mod tests {
         );
         assert_eq!(
             trace_api
-                .trace_call_many(trace_calls(too_many.clone()), None)
+                .trace_call_many(trace_calls(too_many.clone()), None, Default::default())
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -1403,6 +1445,27 @@ mod tests {
             fee_history.reward.is_none(),
             "all: no percentiles were requested, so there should be no rewards result"
         );
+    }
+
+    /// Requesting more blocks than exist since a nonzero genesis returns the blocks since genesis
+    #[tokio::test]
+    async fn test_fee_history_clamps_to_nonzero_genesis() {
+        let genesis_block = 500_010;
+        let block_count = 37;
+        let newest_block = genesis_block + block_count - 1;
+        let genesis = Genesis { number: Some(genesis_block), ..Default::default() };
+        let mock_provider = MockEthProvider::default()
+            .with_chain_spec(ChainSpecBuilder::mainnet().genesis(genesis).build());
+
+        let (eth_api, base_fees_per_gas, gas_used_ratios) =
+            prepare_eth_api(newest_block, None, block_count, mock_provider);
+
+        let fee_history =
+            eth_api.fee_history(U64::from(1024), BlockNumberOrTag::Latest, None).await.unwrap();
+
+        assert_eq!(fee_history.oldest_block, genesis_block);
+        assert_eq!(fee_history.base_fee_per_gas, base_fees_per_gas);
+        assert_eq!(fee_history.gas_used_ratio, gas_used_ratios);
     }
 
     #[tokio::test]
@@ -1784,6 +1847,230 @@ mod tests {
         assert_eq!(estimated, U256::from(21_000));
     }
 
+    /// `eth_estimateGas` waits for a blocking IO permit, like `eth_call`.
+    #[reth_concurrency::test]
+    async fn estimate_gas_takes_blocking_io_permit() {
+        let provider = MockEthProvider::default();
+        provider.add_block(
+            B256::repeat_byte(0x42),
+            Block {
+                header: Header { number: 1, gas_limit: 30_000_000, ..Default::default() },
+                body: BlockBody::default(),
+            },
+        );
+        let api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .max_blocking_io_requests(1)
+        .build();
+        let request = TransactionRequest::default().with_to(Address::repeat_byte(0xaa));
+
+        let permit = api.acquire_owned_blocking_io().await.unwrap();
+        let mut estimate =
+            std::pin::pin!(EthApiServer::estimate_gas(&api, request, None, None, None));
+        assert!(futures::poll!(&mut estimate).is_pending());
+
+        drop(permit);
+        // The semaphore assigns the released permit to its waiter before waking it.
+        assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+        let estimated = estimate.await.unwrap();
+        assert_eq!(estimated, U256::from(21_000));
+    }
+
+    /// `eth_createAccessList`, `eth_estimateGas` and the nonce lookup of `eth_fillTransaction` take
+    /// a blocking IO permit before they spawn their blocking task and move it into that task, so
+    /// dropping the request does not free the permit.
+    #[test]
+    fn create_access_list_permit_stays_with_blocking_task() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let provider = MockEthProvider::default();
+            // Access-list transactions need a post-Berlin block.
+            provider.add_block(
+                B256::repeat_byte(0x42),
+                Block {
+                    header: Header {
+                        number: 13_000_000,
+                        timestamp: 1_629_000_000,
+                        base_fee_per_gas: Some(1_000_000_000),
+                        gas_limit: 30_000_000,
+                        ..Default::default()
+                    },
+                    body: BlockBody::default(),
+                },
+            );
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .max_blocking_io_requests(1)
+            .build();
+            let request = TransactionRequest {
+                gas_price: Some(0),
+                ..TransactionRequest::default().with_to(Address::repeat_byte(0xaa))
+            };
+
+            // Keep the only blocking thread busy so the request's task stays queued.
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            // Polls once, which spawns the blocking task, then drops the request.
+            assert!(futures::FutureExt::now_or_never(EthApiServer::create_access_list(
+                &api,
+                request.clone(),
+                None,
+                None
+            ))
+            .is_none());
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let result =
+                EthApiServer::create_access_list(&api, request.clone(), None, None).await.unwrap();
+            assert_eq!(
+                result,
+                AccessListResult {
+                    access_list: Default::default(),
+                    gas_used: U256::from(21_000),
+                    error: None
+                }
+            );
+            // The permit must be free again, or the estimate below would wait without spawning.
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 1);
+
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            assert!(futures::FutureExt::now_or_never(EthApiServer::estimate_gas(
+                &api,
+                request.clone(),
+                None,
+                None,
+                None
+            ))
+            .is_none());
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let estimated =
+                EthApiServer::estimate_gas(&api, request.clone(), None, None, None).await.unwrap();
+            assert_eq!(estimated, U256::from(21_000));
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 1);
+
+            // A gas limit skips the estimate, so the permit can only come from the nonce lookup.
+            let fill = TransactionRequest {
+                from: Some(Address::repeat_byte(0xbb)),
+                gas: Some(21_000),
+                ..request
+            };
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            assert!(futures::FutureExt::now_or_never(EthApiServer::fill_transaction(&api, fill))
+                .is_none());
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+        });
+    }
+
+    /// A dropped `eth_getBlockAccessList` request stops its replay at the next transaction, so the
+    /// replay does not finish and cache its result.
+    #[tokio::test]
+    #[expect(clippy::await_holding_lock, reason = "the held lock stalls the replay")]
+    async fn block_access_list_replay_stops_when_cancelled() {
+        let provider = MockEthProvider::default();
+        let key = generators::generate_key(&mut rand::rng());
+        let transactions = (0..2)
+            .map(|nonce| {
+                generators::sign_tx_with_key_pair(
+                    key,
+                    reth_ethereum_primitives::Transaction::Legacy(TxLegacy {
+                        chain_id: Some(1),
+                        nonce,
+                        gas_price: 1_000_000_000,
+                        gas_limit: 21_000,
+                        to: TxKind::Call(Address::repeat_byte(0xaa)),
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sender = transactions[0].recover_signer().unwrap();
+        provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+        let block = Block {
+            header: Header {
+                number: 13_000_000,
+                timestamp: 1_629_000_000,
+                base_fee_per_gas: Some(1_000_000_000),
+                gas_limit: 30_000_000,
+                ..Default::default()
+            },
+            body: BlockBody { transactions, ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        provider.add_block(block_hash, block.clone());
+        // The cache reads from its own provider, so the replay's parent state is the request's
+        // only clone of `provider`.
+        let cache_provider = MockEthProvider::default();
+        cache_provider.add_block(block_hash, block);
+        let cache_config = EthStateCacheConfig { cache_computed_bals: true, ..Default::default() };
+        let api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .eth_cache(EthStateCache::spawn_with(cache_provider, cache_config, Runtime::test()))
+        .eth_state_cache_config(cache_config)
+        .build();
+        let permits = api.blocking_io_task_guard().available_permits();
+
+        // Holding the accounts stalls the replay on the first transaction's sender.
+        let accounts = provider.accounts.lock();
+        let mut request = Box::pin(api.get_block_access_list(block_hash.into()));
+        // The replay clones the provider for its parent state once its task has started, so
+        // dropping the request after that cancels a running replay. Other clones held by the
+        // API's background tasks are only dropped, so the lowest count seen is the baseline.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut providers = Arc::strong_count(&provider.accounts);
+            loop {
+                assert!(futures::poll!(&mut request).is_pending());
+                let count = Arc::strong_count(&provider.accounts);
+                if count > providers && api.blocking_io_task_guard().available_permits() < permits {
+                    break
+                }
+                providers = providers.min(count);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        drop(accounts);
+        // Completes once the replay has exited and released its permit.
+        drop(
+            api.blocking_io_task_guard()
+                .clone()
+                .acquire_many_owned(u32::try_from(permits).unwrap())
+                .await
+                .unwrap(),
+        );
+        assert!(api.cache().get_bal(block_hash).await.unwrap().is_none());
+
+        api.get_block_access_list(block_hash.into()).await.unwrap().unwrap();
+        assert!(api.cache().get_bal(block_hash).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn header_responses_omit_size_while_blocks_keep_it() {
         let provider = MockEthProvider::default();
@@ -1886,7 +2173,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_preserves_block_number_and_saturates_fee_overrides() {
+    async fn call_preserves_block_number_and_fee_overrides() {
         let contract = Address::repeat_byte(0xaa);
         let sender = Address::repeat_byte(0x11);
         let provider = MockEthProvider::default()
@@ -1905,38 +2192,39 @@ mod tests {
             },
         );
         let api = build_test_eth_api(provider);
-        // Return NUMBER, BASEFEE, and BLOBBASEFEE.
-        let overrides = EvmOverrides::state(Some(StateOverride::from_iter([(
-            contract,
-            AccountOverride {
-                code: Some(alloy_primitives::bytes!("43600052486020524a60405260606000f3")),
+        let request = TransactionRequest::default()
+            .with_from(sender)
+            .with_to(contract)
+            .with_gas_limit(100_000);
+        let fee = U256::from(u64::MAX) + U256::ONE;
+        for (request, fee, gas_price) in [
+            (TransactionRequest { gas_price: Some(1), ..request.clone() }, U256::MAX, U256::ONE),
+            // The gas price is derived from the fee cap and the base fee override.
+            (request.max_fee_per_gas(u128::MAX).max_priority_fee_per_gas(0), fee, fee),
+        ] {
+            // Return NUMBER, BASEFEE, BLOBBASEFEE, and GASPRICE.
+            let overrides = EvmOverrides::state(Some(StateOverride::from_iter([(
+                contract,
+                AccountOverride {
+                    code: Some(alloy_primitives::bytes!(
+                        "43600052486020524a6040523a60605260806000f3"
+                    )),
+                    ..Default::default()
+                },
+            )])))
+            .with_block(Box::new(BlockOverrides {
+                number: Some(U256::MAX),
+                base_fee: Some(fee),
+                blob_base_fee: Some(fee),
                 ..Default::default()
-            },
-        )])))
-        .with_block(Box::new(BlockOverrides {
-            number: Some(U256::MAX),
-            base_fee: Some(U256::MAX),
-            blob_base_fee: Some(U256::MAX),
-            ..Default::default()
-        }));
-        let result = EthCall::call(
-            &api,
-            TransactionRequest {
-                gas_price: Some(1),
-                ..TransactionRequest::default()
-                    .with_from(sender)
-                    .with_to(contract)
-                    .with_gas_limit(100_000)
-            },
-            None,
-            overrides,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.len(), 96);
-        assert_eq!(U256::from_be_slice(&result[..32]), U256::MAX);
-        assert_eq!(U256::from_be_slice(&result[32..64]), U256::from(u64::MAX));
-        assert_eq!(U256::from_be_slice(&result[64..]), U256::from(u128::MAX));
+            }));
+            let result = EthCall::call(&api, request, None, overrides).await.unwrap();
+            assert_eq!(result.len(), 128);
+            assert_eq!(U256::from_be_slice(&result[..32]), U256::MAX);
+            assert_eq!(U256::from_be_slice(&result[32..64]), fee);
+            assert_eq!(U256::from_be_slice(&result[64..96]), fee);
+            assert_eq!(U256::from_be_slice(&result[96..]), gas_price);
+        }
     }
 
     #[tokio::test]
@@ -2053,8 +2341,10 @@ mod tests {
         let added = Address::repeat_byte(0xbb);
         let absent = Address::repeat_byte(0xcc);
         let slot = |n: u64| B256::from(U256::from(n));
-        let genesis =
-            Genesis::default().with_gas_limit(30_000_000).with_base_fee(Some(0)).extend_accounts([
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(0))
+            .extend_accounts([
                 (sender, GenesisAccount::default().with_balance(U256::from(1_000_000))),
                 (
                     contract,
@@ -2062,7 +2352,14 @@ mod tests {
                         .with_nonce(Some(1))
                         .with_storage(Some([(slot(0), slot(1)), (slot(1), slot(2))].into())),
                 ),
-            ]);
+            ])
+            // Enough unrelated accounts for the trie to have branch nodes that a root can reuse.
+            .extend_accounts((0..1024u64).map(|i| {
+                (
+                    Address::from_word(B256::from(U256::from(0x10000 + i))),
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )
+            }));
         let chain_spec = Arc::new(
             ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis.clone()).build(),
         );
@@ -2079,7 +2376,7 @@ mod tests {
         .build();
         // The first block leaves the overridden accounts untouched. The second replaces storage
         // (including a slot introduced by the first override), then execution overwrites slot zero.
-        // The third executes against the same account again without overriding it.
+        // The final requested block executes against the same account again after two fillers.
         let code = alloy_primitives::bytes!("600960005500");
         let first = SimBlock {
             state_overrides: Some(StateOverride::from_iter([
@@ -2118,14 +2415,19 @@ mod tests {
                 .with_gas_limit(100_000)
                 .with_gas_price(0),
         );
-        let third = SimBlock::default().call(
-            TransactionRequest::default()
-                .with_from(sender)
-                .with_to(contract)
-                .with_nonce(1)
-                .with_gas_limit(100_000)
-                .with_gas_price(0),
-        );
+        let third = SimBlock::default()
+            .with_block_overrides(BlockOverrides {
+                number: Some(U256::from(5)),
+                ..Default::default()
+            })
+            .call(
+                TransactionRequest::default()
+                    .with_from(sender)
+                    .with_to(contract)
+                    .with_nonce(1)
+                    .with_gas_limit(100_000)
+                    .with_gas_price(0),
+            );
         let blocks = EthCall::simulate_v1(
             &api,
             SimulatePayload {
@@ -2138,13 +2440,18 @@ mod tests {
         .await
         .unwrap();
         assert!(blocks[1].calls[0].status);
-        assert!(blocks[2].calls[0].status);
+        assert_eq!(blocks.len(), 5);
+        assert!(blocks[2].calls.is_empty());
+        assert!(blocks[3].calls.is_empty());
+        assert!(blocks[4].calls[0].status);
 
         // Genesis trie construction supplies an independent root for the expected full state.
-        for (index, storage) in [
-            [(slot(0), slot(1)), (slot(1), slot(2)), (slot(2), slot(3))].into_iter().collect(),
-            std::iter::once((slot(0), slot(9))).collect(),
-            std::iter::once((slot(0), slot(9))).collect(),
+        for (index, (nonce, storage)) in [
+            (0, [(slot(0), slot(1)), (slot(1), slot(2)), (slot(2), slot(3))].into_iter().collect()),
+            (1, std::iter::once((slot(0), slot(9))).collect()),
+            (1, std::iter::once((slot(0), slot(9))).collect()),
+            (1, std::iter::once((slot(0), slot(9))).collect()),
+            (2, std::iter::once((slot(0), slot(9))).collect()),
         ]
         .into_iter()
         .enumerate()
@@ -2154,7 +2461,7 @@ mod tests {
                     sender,
                     GenesisAccount::default()
                         .with_balance(U256::from(1_000_000))
-                        .with_nonce(Some(index as u64)),
+                        .with_nonce(Some(nonce)),
                 ),
                 (
                     contract,
@@ -2211,6 +2518,284 @@ mod tests {
                 ),
                 "{err}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_by_tx_hash_match_block_lookups() {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        let mut rng = generators::rng();
+        for (settings, prune_senders) in [
+            (StorageSettings::v2(), false),
+            (StorageSettings::v1(), false),
+            (StorageSettings::v1(), true),
+        ] {
+            let factory = create_test_provider_factory_with_chain_spec(chain_spec.clone());
+            let mut parent = init_genesis_with_settings(&factory, settings).unwrap();
+            // Block 2 starts at a non-zero tx number.
+            let blocks = (1..=2)
+                .map(|number| {
+                    let block = random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(3),
+                            ommers_count: Some(0),
+                            ..Default::default()
+                        },
+                    );
+                    parent = block.hash();
+                    block.try_recover().unwrap()
+                })
+                .collect::<Vec<_>>();
+            let receipts = blocks
+                .iter()
+                .map(|block| {
+                    let mut cumulative_gas_used = 0;
+                    block
+                        .body()
+                        .transactions
+                        .iter()
+                        .map(|tx| {
+                            let mut receipt = random_receipt(&mut rng, tx, Some(2), None);
+                            cumulative_gas_used += receipt.cumulative_gas_used;
+                            receipt.cumulative_gas_used = cumulative_gas_used;
+                            receipt
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let provider_rw = factory.provider_rw().unwrap();
+            provider_rw
+                .append_blocks_with_state(
+                    blocks.clone(),
+                    &ExecutionOutcome { first_block: 1, receipts, ..Default::default() },
+                    Default::default(),
+                )
+                .unwrap();
+            if prune_senders {
+                provider_rw.tx_ref().clear::<tables::TransactionSenders>().unwrap();
+            }
+            provider_rw.update_pipeline_stages(2, false).unwrap();
+            provider_rw.commit().unwrap();
+
+            let api = build_test_eth_api(BlockchainProvider::new(factory).unwrap());
+            for block in &blocks {
+                let mut by_hash = Vec::new();
+                for (sender, tx) in block.transactions_with_sender() {
+                    let tx = EthTransactions::transaction_by_hash(&api, *tx.tx_hash())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_transaction(api.converter())
+                        .unwrap();
+                    assert_eq!(tx.inner.signer(), *sender);
+                    let (_, _, stored_sender) = api
+                        .provider()
+                        .transaction_by_hash_with_meta_and_sender(*tx.inner.tx_hash())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(stored_sender, (!prune_senders).then_some(*sender));
+                    let receipt = EthTransactions::transaction_receipt(&api, *tx.inner.tx_hash())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    by_hash.push((tx, receipt));
+                }
+                assert!(api.cache().get_maybe_block(block.hash()).await.unwrap().is_none());
+
+                let block_receipts =
+                    EthBlocks::block_receipts(&api, block.hash().into()).await.unwrap().unwrap();
+                for (index, (tx, receipt)) in by_hash.into_iter().enumerate() {
+                    assert_eq!(
+                        EthTransactions::transaction_by_block_and_tx_index(
+                            &api,
+                            block.hash().into(),
+                            index
+                        )
+                        .await
+                        .unwrap(),
+                        Some(tx)
+                    );
+                    assert_eq!(receipt, block_receipts[index]);
+                }
+            }
+            assert_eq!(
+                EthTransactions::transaction_receipt(&api, B256::random()).await.unwrap(),
+                None
+            );
+
+            // A block that is missing some of its receipts has no receipt for any transaction.
+            let provider = api.provider().clone();
+            let static_files = provider.static_file_provider();
+            let mut receipts_writer =
+                static_files.latest_writer(StaticFileSegment::Receipts).unwrap();
+            receipts_writer.prune_receipts(1, 2).unwrap();
+            receipts_writer.commit().unwrap();
+            drop(receipts_writer);
+            let api = build_test_eth_api(provider);
+            for tx in &blocks[1].body().transactions {
+                assert_eq!(
+                    EthTransactions::transaction_receipt(&api, *tx.tx_hash()).await.unwrap(),
+                    None
+                );
+            }
+            assert!(EthTransactions::transaction_receipt(
+                &api,
+                *blocks[0].body().transactions[0].tx_hash()
+            )
+            .await
+            .unwrap()
+            .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_bounds_percentiles_with_configured_limit() {
+        for max in [0, 1, MAX_REWARD_PERCENTILE_COUNT, MAX_REWARD_PERCENTILE_COUNT + 1] {
+            let provider = NoopProvider::<ChainSpec>::default();
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .gas_oracle_config(GasPriceOracleConfig {
+                max_reward_percentile_count: max,
+                ..Default::default()
+            })
+            .build();
+            let module = EthApiServer::into_rpc(api);
+
+            for (block_count, count, invalid) in [
+                ("0x0", max.min(MAX_REWARD_PERCENTILE_COUNT), false),
+                ("0x1", max.min(MAX_REWARD_PERCENTILE_COUNT) + 1, true),
+                ("0x0", MAX_REWARD_PERCENTILE_COUNT + 1, true),
+            ] {
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                    "params": [block_count, "latest", vec![0.0; count as usize]],
+                });
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+                if invalid {
+                    let message = if count > MAX_REWARD_PERCENTILE_COUNT {
+                        "invalid reward percentiles at line 1 column 405"
+                    } else {
+                        "invalid reward percentiles"
+                    };
+                    assert_eq!(
+                        response["error"],
+                        serde_json::json!({
+                            "code": INVALID_PARAMS_CODE, "message": message,
+                        })
+                    );
+                } else {
+                    assert_eq!(
+                        response["result"],
+                        serde_json::to_value(FeeHistory::default()).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_preserves_percentile_validation() {
+        let module = EthApiServer::into_rpc(build_test_eth_api(NoopProvider::default()));
+        for percentiles in [vec![-1.0], vec![101.0], vec![50.0, 0.0]] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                "params": ["0x1", "latest", percentiles],
+            });
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+            assert_eq!(
+                response["error"],
+                serde_json::json!({
+                    "code": INVALID_PARAMS_CODE, "message": "invalid reward percentiles",
+                })
+            );
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn simulate_roots_include_system_changes_in_filler_blocks() {
+        let overridden = Address::repeat_byte(0xbb);
+        // Slots the simulation never writes, so the storage trie has reusable branch nodes too.
+        let existing = (0..1024)
+            .map(|i| (B256::from(U256::from(20_000 + i)), B256::with_last_byte(1)))
+            .collect::<BTreeMap<_, _>>();
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(0))
+            .extend_accounts([(
+                BEACON_ROOTS_ADDRESS,
+                GenesisAccount::default()
+                    .with_nonce(Some(1))
+                    .with_code(Some(BEACON_ROOTS_CODE.clone()))
+                    .with_storage(Some(existing.clone())),
+            )])
+            // Enough unrelated accounts for the trie to have branch nodes that a root can reuse.
+            .extend_accounts((0..1024u64).map(|i| {
+                (
+                    Address::from_word(B256::from(U256::from(0x10000 + i))),
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )
+            }));
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            let chain_spec = Arc::new(
+                ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis.clone()).build(),
+            );
+            let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+            init_genesis_with_settings(&factory, settings).unwrap();
+            let provider = BlockchainProvider::new(factory).unwrap();
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .compute_state_root_for_eth_simulate(true)
+            .build();
+            let blocks = EthCall::simulate_v1(
+                &api,
+                SimulatePayload {
+                    block_state_calls: vec![
+                        SimBlock::default().with_state_overrides(StateOverride::from_iter([(
+                            overridden,
+                            AccountOverride::default().with_balance(U256::ONE),
+                        )])),
+                        SimBlock::default().with_block_overrides(BlockOverrides {
+                            number: Some(U256::from(8)),
+                            ..Default::default()
+                        }),
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(blocks.len(), 8);
+
+            let mut storage = existing.clone();
+            for block in blocks {
+                // The beacon root is zero, so only the timestamp slot is non-zero.
+                let timestamp = B256::from(U256::from(block.inner.header.timestamp));
+                storage.insert(timestamp, timestamp);
+                let mut expected = genesis.clone().extend_accounts([(
+                    overridden,
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )]);
+                expected.alloc.get_mut(&BEACON_ROOTS_ADDRESS).unwrap().storage =
+                    Some(storage.clone());
+                let expected =
+                    ChainSpecBuilder::mainnet().cancun_activated().genesis(expected).build();
+                assert_eq!(block.inner.header.state_root, expected.genesis_header().state_root);
+            }
         }
     }
 }
