@@ -791,7 +791,16 @@ impl DiskFileBlobStoreInner {
         trace!(target:"txpool::blob", "[{:?}] writing blob file", tx);
         let path = self.blob_disk_file(tx);
         let previous_size = match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() == data.len() as u64 => {
+            // A cached sidecar can mask same-length corruption on disk. Durable inserts
+            // must compare the file bytes before reuse and replace mismatches atomically.
+            Ok(meta)
+                if meta.is_file() &&
+                    meta.len() == data.len() as u64 &&
+                    (!durable ||
+                        fs::read(&path).map_err(|err| {
+                            DiskFileBlobStoreError::ReadFile(tx, path.clone(), err)
+                        })? == data) =>
+            {
                 // Reuse the bytes, but renew the age-based retention window.
                 return fs::File::options()
                     .write(true)
@@ -990,7 +999,7 @@ pub enum OpenDiskFileBlobStore {
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::BlobTransactionSidecar;
+    use alloy_consensus::{BlobTransactionSidecar, EnvKzgSettings};
     use alloy_eips::{
         eip4844::{kzg_to_versioned_hash, Blob, BlobAndProofV2, Bytes48},
         eip7594::{
@@ -1196,6 +1205,35 @@ mod tests {
     }
 
     #[test]
+    fn durable_batch_repairs_same_length_corruption_on_disk() {
+        let (store, dir) = tmp_store();
+        let tx = B256::with_last_byte(1);
+        let settings = EnvKzgSettings::Default.get();
+        let sidecar =
+            BlobTransactionSidecar::try_from_blobs_with_settings(vec![Blob::default()], settings)
+                .unwrap();
+        let blob = BlobTransactionSidecarVariant::Eip4844(sidecar);
+        let hashes = blob.versioned_hashes().collect::<Vec<_>>();
+        blob.validate(&hashes, settings).unwrap();
+        store.insert(tx, blob.clone().into()).unwrap();
+
+        // Damage the proof without changing the RLP length or the cached sidecar.
+        let path = store.inner.blob_disk_file(tx);
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+
+        store.insert_all_durable(vec![(tx, blob.clone().into())]).unwrap();
+        assert_eq!(store.get(tx).unwrap().as_deref(), Some(&blob));
+        drop(store);
+
+        let reopened = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
+        let stored = reopened.get(tx).unwrap().unwrap();
+        stored.validate(&hashes, settings).unwrap();
+        assert_eq!(*stored, blob);
+    }
+
+    #[test]
     fn durable_batch_reuses_pool_file_and_retries_partial_write() {
         let (store, dir) = tmp_store();
         let blobs = rng_blobs(2);
@@ -1207,6 +1245,8 @@ mod tests {
         assert!(store.insert_all_durable(batch()).is_err());
         assert!(!store.is_cached(&blobs[1].0));
         fs::remove_dir(tmp).unwrap();
+        // A matching pool file must be reusable even if its replacement path is blocked.
+        fs::create_dir(store.inner.blob_disk_file(blobs[0].0).with_extension("tmp")).unwrap();
         store.insert_all_durable(batch()).unwrap();
         assert_eq!(store.blobs_len(), 2);
         let reopened = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
@@ -1240,6 +1280,36 @@ mod tests {
             }
         }
         DiskFileBlobStore::open(blobs, Default::default()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_batch_propagates_pool_file_read_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (store, _dir) = tmp_store();
+        let (tx, blob) = rng_blobs(1).pop().unwrap();
+        store.insert(tx, blob.clone().into()).unwrap();
+        let path = store.inner.blob_disk_file(tx);
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o200)).unwrap();
+        let can_read = fs::File::open(&path).is_ok();
+        let result = store.insert_all_durable(vec![(tx, blob.clone().into())]);
+        fs::set_permissions(&path, permissions).unwrap();
+        if can_read {
+            // A privileged test process can bypass the permission restriction.
+            result.unwrap();
+        } else {
+            let Err(BlobStoreError::Other(err)) = result else {
+                panic!("expected a blob file read error, got {result:?}")
+            };
+            assert!(matches!(
+                err.downcast_ref::<DiskFileBlobStoreError>(),
+                Some(DiskFileBlobStoreError::ReadFile(hash, file, source))
+                    if *hash == tx && file == &path && source.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
+        store.insert_all_durable(vec![(tx, blob.into())]).unwrap();
     }
 
     #[cfg(unix)]
