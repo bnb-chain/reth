@@ -379,6 +379,12 @@ pub trait BlockExecutor: Sized {
         false
     }
 
+    /// Prepares a fresh executor for RPC replay of transactions from a sealed block.
+    ///
+    /// Replay can stop before block finalization. Chains that defer transactions until then
+    /// must execute them inline, including any uninspected transactions before the trace target.
+    fn enable_transaction_replay(&mut self) {}
+
     /// Converts a canonical EIP-7928 block access list into the EVM-native representation.
     fn convert_block_access_list(
         block_access_list: &BlockAccessList,

@@ -923,7 +923,9 @@ where
             .map_err(RethError::other)
             .map_err(Self::Error::from_eth_err)?;
         let evm = self.evm_config().evm_with_env(db, evm_env);
-        Ok(self.evm_config().block_executor_factory().create_executor(evm, ctx))
+        let mut executor = self.evm_config().block_executor_factory().create_executor(evm, ctx);
+        executor.enable_transaction_replay();
+        Ok(executor)
     }
 
     ///
