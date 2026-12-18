@@ -755,6 +755,7 @@ impl EvmFactory for NativeReadEvmFactory {
             PrecompileId::custom("native-reader"),
             |_, _, _| {
                 native_reads::account(Address::with_last_byte(0x44));
+                native_reads::native_contract(Address::with_last_byte(0x20));
                 Ok(PrecompileOutput::new(Bytes::new()))
             },
         ));
@@ -779,6 +780,18 @@ async fn native_reads_from_replay_do_not_leak_into_the_target_transaction() {
     for mux in [false, true] {
         let options = prestate_options(json!({"includeEmpty":true}), mux);
         for (tx, observed) in [(preceding_hash, true), (hash, false)] {
+            let diff = prestate_options(json!({"diffMode":true}), mux);
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"debug_traceTransaction","params":[tx,diff]});
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("error").is_none(), "{response}");
+            let result =
+                if mux { &response["result"]["prestateTracer"] } else { &response["result"] };
+            assert_eq!(
+                result["post"].get(format!("{:#x}", Address::with_last_byte(0x20))),
+                observed.then(|| json!({"codeHash":B256::ZERO})).as_ref(),
+                "{response}"
+            );
             let request = json!({"jsonrpc":"2.0","id":1,"method":"debug_traceTransaction","params":[tx,options]});
             let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
             let response: Value = serde_json::from_str(&response).unwrap();

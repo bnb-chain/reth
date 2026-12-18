@@ -12,6 +12,10 @@ use std::{cell::RefCell, collections::BTreeSet};
 pub struct NativeReads {
     /// Each observed account and its observed storage keys; an empty set means an account read.
     pub accounts: AddressMap<BTreeSet<U256>>,
+    /// Protocol balance changes do not by themselves count as an EVM account access.
+    pub(crate) fee_recipient: Option<Address>,
+    /// Native contracts which can execute without a backing state account.
+    pub(crate) precompiles: BTreeSet<Address>,
 }
 
 thread_local! {
@@ -43,6 +47,26 @@ pub(crate) fn clear() {
     READS.with(|slot| {
         if let Some(reads) = slot.borrow_mut().as_mut() {
             reads.accounts.clear();
+            reads.fee_recipient = None;
+            reads.precompiles.clear();
+        }
+    });
+}
+
+/// Mark a protocol fee recipient. An explicit read, transfer or call still takes precedence.
+pub fn protocol_fee_recipient(address: Address) {
+    READS.with(|slot| {
+        if let Some(reads) = slot.borrow_mut().as_mut() {
+            reads.fee_recipient = Some(address);
+        }
+    });
+}
+
+/// Record a native call whose target can have no state account, even after a revert.
+pub fn native_contract(address: Address) {
+    READS.with(|slot| {
+        if let Some(reads) = slot.borrow_mut().as_mut() {
+            reads.precompiles.insert(address);
         }
     });
 }
@@ -70,6 +94,18 @@ pub fn storage(address: Address, key: U256) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_the_prefix_discards_protocol_and_native_markers() {
+        let address = Address::with_last_byte(9);
+        let (_, reads) = capture(true, || {
+            protocol_fee_recipient(address);
+            native_contract(address);
+            clear();
+        });
+        assert_eq!(reads.fee_recipient, None);
+        assert!(reads.precompiles.is_empty());
+    }
 
     #[test]
     fn scopes_restore_after_panic_and_isolate_requests_and_threads() {

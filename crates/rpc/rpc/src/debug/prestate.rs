@@ -30,12 +30,13 @@ pub(super) fn inspect<R, E>(
             .get(&GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::PreStateTracer))
             .and_then(|opts| opts.clone().unwrap_or_default().into_pre_state_config().ok()),
         _ => None,
-    }
-    .filter(|config| !config.is_diff_mode());
+    };
     let (result, native) = native_reads::capture(config.is_some(), || {
         execute((inspector, Observations { config, ..Default::default() }))
     });
     let ((inspector, mut observations), output) = result?;
+    observations.reads.fee_recipient = native.fee_recipient;
+    observations.reads.precompiles = native.precompiles;
     for (address, keys) in native.accounts {
         observations.reads.accounts.entry(address).or_default().extend(keys);
     }
@@ -63,9 +64,6 @@ impl Observations {
         } else {
             frame
         };
-        let GethTrace::PreStateTracer(PreStateFrame::Default(pre)) = frame else {
-            return Ok(trace)
-        };
         self.reads.accounts.entry(tx.signer()).or_default();
         self.reads.accounts.entry(block.beneficiary).or_default();
         if let Some(to) = tx.to() {
@@ -76,6 +74,35 @@ impl Observations {
                 self.reads.accounts.entry(authority).or_default();
             }
         }
+        let GethTrace::PreStateTracer(frame) = frame else { return Ok(trace) };
+        let pre = match frame {
+            PreStateFrame::Default(pre) => pre,
+            PreStateFrame::Diff(diff) => {
+                // Geth diffs the accounts observed by the tracer, not every protocol write.
+                if let Some(address) = self.reads.fee_recipient &&
+                    !self.reads.accounts.contains_key(&address)
+                {
+                    diff.pre.remove(&address);
+                    diff.post.remove(&address);
+                }
+                // Geth compares an omitted pre-code hash as KECCAK_EMPTY, but reads a
+                // zero post-code hash for an absent native contract. Preserve real changes.
+                for address in self.reads.precompiles {
+                    if !diff.post.contains_key(&address) &&
+                        !diff.pre.contains_key(&address) &&
+                        db.get_account(&address)
+                            .map_err(DebugInspectorError::Database)?
+                            .is_none()
+                    {
+                        diff.post.insert(
+                            address,
+                            AccountState { code_hash: Some(B256::ZERO), ..Default::default() },
+                        );
+                    }
+                }
+                return Ok(trace)
+            }
+        };
         // Use the original state for reverted reads and rejected creation candidates.
         // The final journal may omit these entirely, even for a prefunded address.
         pre.0.retain(|address, _| self.reads.accounts.contains_key(address));
@@ -173,9 +200,16 @@ impl<T: EvmTypesHost> Inspector<T> for Observations {
             op::SELFDESTRUCT => {
                 stack.peek(0).map(|addr| (Address::from_word(B256::from(addr)), None))
             }
-            op::SLOAD | op::SSTORE => stack.peek(0).map(|key| (caller, Some(key))),
+            op::SLOAD | op::SSTORE if self.config.is_some_and(|c| !c.is_diff_mode()) => {
+                stack.peek(0).map(|key| (caller, Some(key)))
+            }
             _ => None,
         };
+        // Diff mode needs explicit account accesses to distinguish a fee payment
+        // from a user transfer. Creation candidates and storage are in the journal.
+        if self.config.is_some_and(|config| config.is_diff_mode()) {
+            return
+        }
         // Observe CREATE before static-context and balance failures, after gas checks.
         // CREATE2 needs the raw offset, which the message hook discards for empty initcode.
         if op == op::CREATE && interp.is_static() ||
