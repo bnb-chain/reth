@@ -12,13 +12,15 @@ use crate::transactions::constants::{
         DEFAULT_MAX_COUNT_CONCURRENT_REQUESTS, DEFAULT_MAX_COUNT_CONCURRENT_REQUESTS_PER_PEER,
     },
     tx_manager::{
-        DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS, DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
+        DEFAULT_MAX_BYTE_SIZE_PENDING_POOL_IMPORTS, DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS,
+        DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES, MIN_BLOB_FETCH_PROBABILITY,
     },
 };
 use alloy_eips::eip2718::IsTyped2718;
 use alloy_primitives::B256;
 use derive_more::Display;
 use reth_eth_wire::NetworkPrimitives;
+use reth_network_peers::PeerId;
 use reth_network_types::peers::kind::PeerKind;
 
 /// Configuration for managing transactions within the network.
@@ -33,6 +35,11 @@ pub struct TransactionsManagerConfig {
     /// remains may exceed this limit by at most 255 transactions; broadcasts are truncated to fit.
     #[cfg_attr(feature = "serde", serde(default = "default_max_pending_pool_imports"))]
     pub max_pending_pool_imports: usize,
+    /// Soft limit on the encoded byte size of concurrent transaction imports, including blob
+    /// sidecars. A fetched response admitted while capacity remains may exceed this limit by one
+    /// response message; broadcasts are truncated to fit.
+    #[cfg_attr(feature = "serde", serde(default = "default_max_pending_pool_imports_bytes"))]
+    pub max_pending_pool_imports_bytes: usize,
     /// How new pending transactions are propagated.
     #[cfg_attr(feature = "serde", serde(default))]
     pub propagation_mode: TransactionPropagationMode,
@@ -45,11 +52,25 @@ pub struct TransactionsManagerConfig {
     /// When the budget is exhausted, new events are dropped.
     #[cfg_attr(feature = "serde", serde(default = "default_tx_channel_memory_limit_bytes"))]
     pub tx_channel_memory_limit_bytes: usize,
+    /// Probability, in percent, of fetching an eth/72 blob transaction in full rather than
+    /// sampling it, at least [`MIN_BLOB_FETCH_PROBABILITY`].
+    #[cfg_attr(feature = "serde", serde(default = "default_blob_fetch_probability"))]
+    pub blob_fetch_probability: u8,
+}
+
+#[cfg(feature = "serde")]
+const fn default_blob_fetch_probability() -> u8 {
+    MIN_BLOB_FETCH_PROBABILITY
 }
 
 #[cfg(feature = "serde")]
 const fn default_max_pending_pool_imports() -> usize {
     DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS
+}
+
+#[cfg(feature = "serde")]
+const fn default_max_pending_pool_imports_bytes() -> usize {
+    DEFAULT_MAX_BYTE_SIZE_PENDING_POOL_IMPORTS
 }
 
 #[cfg(feature = "serde")]
@@ -63,9 +84,11 @@ impl Default for TransactionsManagerConfig {
             transaction_fetcher_config: TransactionFetcherConfig::default(),
             max_transactions_seen_by_peer_history: DEFAULT_MAX_COUNT_TRANSACTIONS_SEEN_BY_PEER,
             max_pending_pool_imports: DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS,
+            max_pending_pool_imports_bytes: DEFAULT_MAX_BYTE_SIZE_PENDING_POOL_IMPORTS,
             propagation_mode: TransactionPropagationMode::default(),
             ingress_policy: TransactionIngressPolicy::default(),
             tx_channel_memory_limit_bytes: DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
+            blob_fetch_probability: MIN_BLOB_FETCH_PROBABILITY,
         }
     }
 }
@@ -201,6 +224,16 @@ pub trait TransactionPropagationPolicy<N: NetworkPrimitives>:
     /// filtered out also don't receive the pending pool announcement on session establishment and
     /// are served empty responses to `GetPooledTransactions` requests.
     fn can_propagate(&self, peer: &mut PeerMetadata<N>) -> bool;
+
+    /// Additional filter for unsolicited full transactions and transaction hashes.
+    ///
+    /// Applies to regular gossip, initial pool announcements and targeted/forced propagation.
+    /// Existing base-policy checks remain at their original call sites: targeted propagation
+    /// historically bypasses [`Self::can_propagate`], while regular/initial gossip also requires
+    /// it. Explicit `GetPooledTransactions` responses use only [`Self::can_propagate`].
+    fn can_propagate_proactively(&self, _peer_id: &PeerId, _peer: &mut PeerMetadata<N>) -> bool {
+        true
+    }
 
     /// A callback on the policy when a new peer session is established.
     fn on_session_established(&mut self, peer: &mut PeerMetadata<N>);

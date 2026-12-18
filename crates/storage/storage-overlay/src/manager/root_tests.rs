@@ -195,9 +195,9 @@ fn cached_ancestors_preserve_roots_and_proofs_across_deletions_and_forks() {
             }
             for cached in anchor + 1..10 {
                 for tip in cached + 2..12 {
-                    let manager = OverlayManager::default();
+                    let (manager, mut writer) = crate::test_utils::overlay_manager_with_writer();
                     for block in canonical.blocks.iter().chain(&fork.blocks) {
-                        manager.insert_block(block.clone());
+                        writer.insert_executed(block.clone());
                     }
                     let anchor_hash = canonical.blocks[anchor].recovered_block().hash();
                     let cached_hash = canonical.blocks[cached].recovered_block().hash();
@@ -208,7 +208,7 @@ fn cached_ancestors_preserve_roots_and_proofs_across_deletions_and_forks() {
                     let held = TrieInputSorted::new(nodes, state, Default::default());
                     // A ready overlay at the same height on another fork must never be selected.
                     if cached > 4 && anchor <= 4 {
-                        manager.state_trie_overlays.entries.insert(
+                        manager.inner.state_trie_overlays.entries.insert(
                             OverlayCacheKey {
                                 anchor_hash,
                                 tip_hash: fork.blocks[cached].recovered_block().hash(),
@@ -219,7 +219,8 @@ fn cached_ancestors_preserve_roots_and_proofs_across_deletions_and_forks() {
                         );
                     }
                     let parent_state = manager
-                        .block_state(canonical.blocks[tip].recovered_block().hash())
+                        .in_memory_state()
+                        .state_by_hash(canonical.blocks[tip].recovered_block().hash())
                         .unwrap();
                     let (nodes, state) = manager
                         .overlay_for_parent(
@@ -229,7 +230,7 @@ fn cached_ancestors_preserve_roots_and_proofs_across_deletions_and_forks() {
                         )
                         .unwrap();
                     assert_eq!(
-                        manager.state_trie_overlays.entries.contains_key(&key),
+                        manager.inner.state_trie_overlays.entries.contains_key(&key),
                         !write_to_cache
                     );
                     let cold = merge_blocks(
@@ -256,9 +257,9 @@ fn cached_ancestors_preserve_roots_and_proofs_across_deletions_and_forks() {
 fn persisted_anchor_change_does_not_reuse_old_overlay() {
     let fixture = fixture(0);
     let factory = create_test_provider_factory();
-    let manager = OverlayManager::default();
+    let (manager, mut writer) = crate::test_utils::overlay_manager_with_writer();
     for block in &fixture.blocks {
-        manager.insert_block(block.clone());
+        writer.insert_executed(block.clone());
     }
     persist(&factory, &fixture.blocks[0]);
     let old_anchor = fixture.blocks[0].recovered_block().hash();
@@ -271,6 +272,7 @@ fn persisted_anchor_change_does_not_reuse_old_overlay() {
     let tip = fixture.blocks[11].recovered_block().hash();
     let (nodes, state) = super::tests::overlay_for_parent(&manager, tip, anchor).unwrap();
     assert!(manager
+        .inner
         .state_trie_overlays
         .entries
         .contains_key(&OverlayCacheKey { anchor_hash: old_anchor, tip_hash: cached_hash }));

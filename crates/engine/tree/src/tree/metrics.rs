@@ -1,5 +1,6 @@
 use crate::tree::{payload_processor::reuse::ReuseMiss, TreeOutcome};
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
+use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_engine_primitives::{ForkchoiceStatus, InsertBlockProcessingError, OnForkChoiceUpdated};
 use reth_errors::ProviderError;
 use reth_evm::metrics::ExecutorMetrics;
@@ -9,7 +10,7 @@ use reth_metrics::{
     thread::{ThreadResourceUsage, ThreadResourceUsageDelta},
     Metrics,
 };
-use reth_primitives_traits::{constants::gas_units::MEGAGAS, FastInstant as Instant};
+use reth_primitives_traits::constants::gas_units::MEGAGAS;
 use reth_trie::updates::TrieUpdates;
 use std::time::Duration;
 
@@ -208,6 +209,8 @@ pub struct EngineMetrics {
     pub(crate) executed_blocks: Gauge,
     /// How many already executed blocks were directly inserted into the tree.
     pub(crate) inserted_already_executed_blocks: Counter,
+    /// Downloaded blocks ignored because their height is already locally finalized.
+    pub(crate) downloaded_blocks_ignored_finalized_total: Counter,
     /// The number of times the pipeline was run.
     pub(crate) pipeline_runs: Counter,
     /// Newly arriving block hash is not present in executed blocks cache storage
@@ -678,7 +681,7 @@ mod tests {
     use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
     use reth_ethereum_primitives::Receipt;
     use reth_execution_types::BlockExecutionResult;
-    use reth_revm::db::BundleState;
+    use reth_trie_common::bundle_state::BundleState;
 
     fn setup_test_recorder() -> Snapshotter {
         let recorder = DebuggingRecorder::new();

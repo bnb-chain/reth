@@ -1,8 +1,9 @@
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
-use alloy_primitives::BlockNumber;
-use parking_lot::RwLock;
+use alloy_primitives::{BlockNumber, B256};
+
 use reth_chainspec::ChainInfo;
+use reth_concurrency::sync::parking_lot::RwLock;
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use std::{
     sync::{
@@ -11,7 +12,10 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
+
+/// Maximum number of finalized header events retained for slow subscribers.
+const FINALIZED_HEADER_BUFFER_SIZE: usize = 4096;
 
 /// Tracks the chain info: canonical head, safe block, finalized block.
 #[derive(Debug, Clone)]
@@ -24,13 +28,9 @@ where
     N: NodePrimitives,
     N::BlockHeader: BlockHeader,
 {
-    /// Create a new chain info container for the given canonical head and finalized header if it
-    /// exists.
-    pub fn new(
-        head: SealedHeader<N::BlockHeader>,
-        finalized: Option<SealedHeader<N::BlockHeader>>,
-        safe: Option<SealedHeader<N::BlockHeader>>,
-    ) -> Self {
+    /// Create a new chain info container that starts from the given headers.
+    pub fn new(chain_info_headers: ChainInfoHeaders<N::BlockHeader>) -> Self {
+        let ChainInfoHeaders { canonical_head: head, safe, finalized } = chain_info_headers;
         let (finalized_block, _) = watch::channel(finalized);
         let (safe_block, _) = watch::channel(safe);
         let (persisted_block, _) = watch::channel(None);
@@ -43,6 +43,7 @@ where
                 canonical_head: RwLock::new(head),
                 safe_block,
                 finalized_block,
+                finalized_header_hashes: broadcast::channel(FINALIZED_HEADER_BUFFER_SIZE).0,
                 persisted_block,
             }),
         }
@@ -129,6 +130,9 @@ where
     pub fn set_finalized(&self, header: SealedHeader<N::BlockHeader>) {
         self.inner.finalized_block.send_if_modified(|current_header| {
             if current_header.as_ref().map(SealedHeader::hash) != Some(header.hash()) {
+                // Publish under the same lock as the watch update to preserve event order.
+                // A watch receiver alone can coalesce several finality advances into one.
+                let _ = self.inner.finalized_header_hashes.send(header.hash());
                 let _ = current_header.replace(header);
                 return true
             }
@@ -154,6 +158,11 @@ where
         &self,
     ) -> watch::Receiver<Option<SealedHeader<N::BlockHeader>>> {
         self.inner.finalized_block.subscribe()
+    }
+
+    /// Subscribe to finalized header hashes without coalescing intermediate updates.
+    pub fn subscribe_finalized_header_hashes(&self) -> broadcast::Receiver<B256> {
+        self.inner.finalized_header_hashes.subscribe()
     }
 
     /// Subscribe to the safe block.
@@ -183,8 +192,22 @@ struct ChainInfoInner<N: NodePrimitives = reth_ethereum_primitives::EthPrimitive
     safe_block: watch::Sender<Option<SealedHeader<N::BlockHeader>>>,
     /// The block that the beacon node considers finalized.
     finalized_block: watch::Sender<Option<SealedHeader<N::BlockHeader>>>,
+    /// Buffered finality events for consumers that need every update.
+    finalized_header_hashes: broadcast::Sender<B256>,
     /// The last block that was persisted to disk.
     persisted_block: watch::Sender<Option<BlockNumHash>>,
+}
+
+/// The headers a [`ChainInfoTracker`] starts from: the canonical head and, if known, the safe and
+/// finalized blocks.
+#[derive(Debug, Clone)]
+pub struct ChainInfoHeaders<H> {
+    /// The canonical head.
+    pub canonical_head: SealedHeader<H>,
+    /// The safe block, if one is known.
+    pub safe: Option<SealedHeader<H>>,
+    /// The finalized block, if one is known.
+    pub finalized: Option<SealedHeader<H>>,
 }
 
 #[cfg(test)]
@@ -195,14 +218,51 @@ mod tests {
     use reth_testing_utils::{generators, generators::random_header};
 
     #[test]
+    fn finalized_hash_events_preserve_updates_and_subscription_boundary() {
+        let mut rng = generators::rng();
+        let initial = random_header(&mut rng, 10, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: initial.clone(),
+            finalized: Some(initial.clone()),
+            safe: None,
+        });
+        let mut events = tracker.subscribe_finalized_header_hashes();
+        let watch = tracker.subscribe_finalized_block();
+        // Existing finality is not replayed, and duplicate updates are suppressed.
+        tracker.set_finalized(initial);
+        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        let first = random_header(&mut rng, 11, None);
+        let second = random_header(&mut rng, 15, None);
+        tracker.set_canonical_head(second.clone());
+        tracker.set_safe(first.clone());
+        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        tracker.set_finalized(first.clone());
+        tracker.set_finalized(first.clone());
+        let mut later = tracker.subscribe_finalized_header_hashes();
+        tracker.set_finalized(second.clone());
+        // No receiver was polled between the updates. The event feed retains both,
+        // while the watch channel only retains the latest header. Height gaps do
+        // not manufacture events for headers that were never announced.
+        assert_eq!(watch.borrow().as_ref().unwrap().hash(), second.hash());
+        assert_eq!(events.try_recv().unwrap(), first.hash());
+        assert_eq!(events.try_recv().unwrap(), second.hash());
+        assert_eq!(later.try_recv().unwrap(), second.hash());
+        assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert!(matches!(later.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    }
+
+    #[test]
     fn test_chain_info() {
         // Create a random header
         let mut rng = generators::rng();
         let header = random_header(&mut rng, 10, None);
 
         // Create a new chain info tracker with the header
-        let tracker: ChainInfoTracker<EthPrimitives> =
-            ChainInfoTracker::new(header.clone(), None, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: header.clone(),
+            safe: None,
+            finalized: None,
+        });
 
         // Fetch the chain information from the tracker
         let chain_info = tracker.chain_info();
@@ -212,14 +272,18 @@ mod tests {
         assert_eq!(chain_info.best_hash, header.hash());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_on_forkchoice_update_received() {
         // Create a random block header
         let mut rng = generators::rng();
         let header = random_header(&mut rng, 10, None);
 
         // Create a new chain info tracker with the header
-        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(header, None, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: header,
+            safe: None,
+            finalized: None,
+        });
 
         // Assert that there has been no forkchoice update yet (the timestamp is None)
         assert!(tracker.last_forkchoice_update_received_at().is_none());
@@ -231,7 +295,7 @@ mod tests {
         assert!(tracker.last_forkchoice_update_received_at().is_some());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_set_canonical_head() {
         // Create a random number generator
         let mut rng = generators::rng();
@@ -240,7 +304,11 @@ mod tests {
         let header2 = random_header(&mut rng, 20, None);
 
         // Create a new chain info tracker with the first header
-        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(header1, None, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: header1,
+            safe: None,
+            finalized: None,
+        });
 
         // Set the second header as the canonical head of the tracker
         tracker.set_canonical_head(header2.clone());
@@ -250,7 +318,7 @@ mod tests {
         assert_eq!(canonical_head, header2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_set_safe() {
         // Create a random number generator
         let mut rng = generators::rng();
@@ -261,7 +329,11 @@ mod tests {
         let header2 = random_header(&mut rng, 20, None);
 
         // Create a new chain info tracker with the first header (header1)
-        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(header1, None, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: header1,
+            safe: None,
+            finalized: None,
+        });
 
         // Call the set_safe method with the second header (header2)
         tracker.set_safe(header2.clone());
@@ -296,7 +368,7 @@ mod tests {
         assert_eq!(updated_safe_header, header3);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_set_finalized() {
         // Create a random number generator
         let mut rng = generators::rng();
@@ -307,7 +379,11 @@ mod tests {
         let header3 = random_header(&mut rng, 30, None);
 
         // Create a new chain info tracker with the first header
-        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(header1, None, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: header1,
+            safe: None,
+            finalized: None,
+        });
 
         // Initial state: finalize header should be None
         assert!(tracker.get_finalized_header().is_none());
@@ -337,40 +413,50 @@ mod tests {
         assert_eq!(updated_finalized_header.unwrap(), header3);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_finalized_num_hash() {
         // Create a random header
         let mut rng = generators::rng();
         let finalized_header = random_header(&mut rng, 10, None);
 
         // Create a new chain info tracker with the finalized header
-        let tracker: ChainInfoTracker<EthPrimitives> =
-            ChainInfoTracker::new(finalized_header.clone(), Some(finalized_header.clone()), None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: finalized_header.clone(),
+            safe: None,
+            finalized: Some(finalized_header.clone()),
+        });
 
         // Assert that the BlockNumHash returned matches the finalized header
         assert_eq!(tracker.get_finalized_num_hash(), Some(finalized_header.num_hash()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_safe_num_hash() {
         // Create a random header
         let mut rng = generators::rng();
         let safe_header = random_header(&mut rng, 10, None);
 
         // Create a new chain info tracker with the safe header
-        let tracker: ChainInfoTracker<EthPrimitives> =
-            ChainInfoTracker::new(safe_header.clone(), None, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: safe_header.clone(),
+            safe: None,
+            finalized: None,
+        });
         tracker.set_safe(safe_header.clone());
 
         // Assert that the BlockNumHash returned matches the safe header
         assert_eq!(tracker.get_safe_num_hash(), Some(safe_header.num_hash()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_set_persisted() {
         let mut rng = generators::rng();
         let header = random_header(&mut rng, 10, None);
-        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(header, None, None);
+        let tracker: ChainInfoTracker<EthPrimitives> = ChainInfoTracker::new(ChainInfoHeaders {
+            canonical_head: header,
+            safe: None,
+            finalized: None,
+        });
 
         // Initial state: persisted block should be None
         assert!(tracker.get_persisted_num_hash().is_none());

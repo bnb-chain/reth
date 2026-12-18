@@ -1,7 +1,9 @@
-use crate::{execute::ExecutableTxFor, ConfigureEvm, EvmEnvFor, ExecutionCtxFor, TxEnvFor};
+use crate::{
+    execute::{ExecutableTxFor, ExecutableTxParts, RecoveredTx},
+    ConfigureEvm, EvmEnvFor, ExecutionCtxFor, TxEnvFor,
+};
 use alloy_consensus::transaction::Either;
-use alloy_evm::{block::ExecutableTxParts, RecoveredTx};
-use rayon::prelude::*;
+use reth_concurrency::sync::rayon::{iter::Map, prelude::*};
 use reth_primitives_traits::TxTy;
 
 /// [`ConfigureEvm`] extension providing methods for executing payloads.
@@ -151,8 +153,8 @@ where
 {
     type Item = Either<L::Item, R::Item>;
     type Iter = Either<
-        rayon::iter::Map<L::Iter, fn(L::Item) -> Either<L::Item, R::Item>>,
-        rayon::iter::Map<R::Iter, fn(R::Item) -> Either<L::Item, R::Item>>,
+        Map<L::Iter, fn(L::Item) -> Either<L::Item, R::Item>>,
+        Map<R::Iter, fn(R::Item) -> Either<L::Item, R::Item>>,
     >;
 
     fn into_par_iter(self) -> Self::Iter {
@@ -181,9 +183,6 @@ where
         }
     }
 }
-
-// SAFETY: `EitherIter` is just a newtype over `Either<L, R>`.
-unsafe impl<L: Send, R: Send> Send for EitherIter<L, R> {}
 
 impl<A: ExecutableTxTuple, B: ExecutableTxTuple> ExecutableTxTuple for Either<A, B> {
     type RawTx = Either<A::RawTx, B::RawTx>;

@@ -1,14 +1,19 @@
 //! Configuration files.
 use reth_network_peers::TrustedPeer;
 use reth_network_types::{PeersConfig, SessionsConfig};
-use reth_prune_types::{PruneModes, MINIMUM_UNWIND_SAFE_DISTANCE};
+use reth_prune_types::{PruneMode, PruneModes, MINIMUM_UNWIND_SAFE_DISTANCE};
 use reth_stages_types::ExecutionStageThresholds;
-use reth_static_file_types::{StaticFileMap, StaticFileSegment};
+use reth_static_file_types::{
+    blocks_per_file_for_prune_distance, StaticFileMap, StaticFileSegment,
+};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
 use url::Url;
+
+#[cfg(feature = "serde")]
+use jiff::fmt::serde::unsigned_duration::friendly::compact;
 
 #[cfg(feature = "serde")]
 const EXTENSION: &str = "toml";
@@ -53,7 +58,11 @@ impl Config {
     /// A new configuration file is created with default values if none
     /// exists.
     pub fn from_path(path: impl AsRef<Path>) -> eyre::Result<Self> {
-        let path = path.as_ref();
+        Self::from_path_inner(path.as_ref())
+    }
+
+    /// Non-generic body of [`Self::from_path`], so the TOML code compiles once in this crate.
+    fn from_path_inner(path: &Path) -> eyre::Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(cfg_string) => {
                 toml::from_str(&cfg_string).map_err(|e| eyre::eyre!("Failed to parse TOML: {e}"))
@@ -281,7 +290,7 @@ pub struct ExecutionConfig {
     #[cfg_attr(
         feature = "serde",
         serde(
-            serialize_with = "humantime_serde::serialize",
+            serialize_with = "compact::optional::serialize",
             deserialize_with = "deserialize_duration"
         )
     )]
@@ -518,6 +527,22 @@ impl StaticFilesConfig {
         }
         map
     }
+
+    /// Returns the configured block counts for new files. When receipts are pruned by distance,
+    /// an unset receipt file size is derived from that distance because pruning deletes whole
+    /// files.
+    pub fn blocks_per_file_with_pruning(
+        &self,
+        receipts_prune_mode: Option<PruneMode>,
+    ) -> StaticFileMap<u64> {
+        let mut sizes = self.as_blocks_per_file_map();
+        if let Some(PruneMode::Distance(distance)) = receipts_prune_mode {
+            sizes
+                .entry(StaticFileSegment::Receipts)
+                .or_insert_with(|| blocks_per_file_for_prune_distance(distance));
+        }
+        sizes
+    }
 }
 
 /// History stage configuration.
@@ -633,7 +658,7 @@ where
     #[derive(serde::Deserialize)]
     #[serde(untagged)]
     enum AnyDuration {
-        #[serde(deserialize_with = "humantime_serde::deserialize")]
+        #[serde(deserialize_with = "compact::optional::deserialize")]
         Human(Option<Duration>),
         Duration(Option<Duration>),
     }

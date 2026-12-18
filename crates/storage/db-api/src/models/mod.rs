@@ -252,8 +252,39 @@ add_wrapper_struct!((U256, CompactU256));
 add_wrapper_struct!((u64, CompactU64));
 add_wrapper_struct!((ClientVersion, CompactClientVersion));
 
+/// Raw binary blob storing a Parlia consensus snapshot for BNB Smart Chain checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ParliaSnapshotBlob(pub Vec<u8>);
+
+impl crate::table::Compress for ParliaSnapshotBlob {
+    type Compressed = Vec<u8>;
+
+    fn compress(self) -> Self::Compressed {
+        self.0
+    }
+
+    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
+        buf.put_slice(&self.0);
+    }
+}
+
+impl crate::table::Decompress for ParliaSnapshotBlob {
+    fn decompress(value: &[u8]) -> Result<Self, reth_codecs::DecompressError> {
+        Ok(Self(value.to_vec()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use reth_codecs::{test_utils::UnusedBits, validate_bitflag_backwards_compat};
+    use reth_primitives_traits::Account;
+    use reth_prune_types::{PruneCheckpoint, PruneMode};
+    use reth_stages_types::{
+        AccountHashingCheckpoint, CheckpointBlockRange, EntitiesCheckpoint, ExecutionCheckpoint,
+        HeadersCheckpoint, IndexHistoryCheckpoint, StageCheckpoint, StageUnitCheckpoint,
+        StorageHashingCheckpoint,
+    };
+
     // each value in the database has an extra field named flags that encodes metadata about other
     // fields in the value, e.g. offset and length.
     //
@@ -262,14 +293,6 @@ mod tests {
     #[test]
     fn test_ensure_backwards_compatibility() {
         use super::*;
-        use reth_codecs::{test_utils::UnusedBits, validate_bitflag_backwards_compat};
-        use reth_primitives_traits::Account;
-        use reth_prune_types::{PruneCheckpoint, PruneMode, PruneSegment};
-        use reth_stages_types::{
-            AccountHashingCheckpoint, CheckpointBlockRange, EntitiesCheckpoint,
-            ExecutionCheckpoint, HeadersCheckpoint, IndexHistoryCheckpoint, StageCheckpoint,
-            StageUnitCheckpoint, StorageHashingCheckpoint,
-        };
         assert_eq!(Account::bitflag_encoded_bytes(), 2);
         assert_eq!(AccountHashingCheckpoint::bitflag_encoded_bytes(), 1);
         assert_eq!(CheckpointBlockRange::bitflag_encoded_bytes(), 1);
@@ -307,27 +330,5 @@ mod tests {
         validate_bitflag_backwards_compat!(StoredBlockBodyIndices, UnusedBits::Zero);
         validate_bitflag_backwards_compat!(StoredBlockWithdrawals, UnusedBits::Zero);
         validate_bitflag_backwards_compat!(StorageHashingCheckpoint, UnusedBits::NotZero);
-    }
-}
-
-/// Raw binary blob storing a Parlia consensus snapshot for BNB Smart Chain checkpoints.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ParliaSnapshotBlob(pub Vec<u8>);
-
-impl crate::table::Compress for ParliaSnapshotBlob {
-    type Compressed = Vec<u8>;
-
-    fn compress(self) -> Self::Compressed {
-        self.0
-    }
-
-    fn compress_to_buf<B: bytes::BufMut + AsMut<[u8]>>(&self, buf: &mut B) {
-        buf.put_slice(&self.0);
-    }
-}
-
-impl crate::table::Decompress for ParliaSnapshotBlob {
-    fn decompress(value: &[u8]) -> Result<Self, reth_codecs::DecompressError> {
-        Ok(Self(value.to_vec()))
     }
 }

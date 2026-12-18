@@ -33,7 +33,7 @@ pub mod utils;
 pub use alloy_rpc_types_eth::FillTransaction;
 pub use block::CachedTransaction;
 pub use block_overrides_ext::BlockOverridesExt;
-pub use builder::config::{EthConfig, EthFilterConfig};
+pub use builder::config::{EthConfig, EthFilterConfig, LogFilterLimits};
 pub use cache::{
     config::EthStateCacheConfig, db::StateCacheDb, multi_consumer::MultiConsumerLruCache,
     EthStateCache,

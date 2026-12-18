@@ -99,6 +99,11 @@ pub mod args {
 /// the `reth_node_core::args` re-export for more details.
 pub mod version {
     pub use reth_node_core::version::*;
+
+    /// Returns the build metadata of this Reth package for clients embedding it.
+    pub fn default_reth_version_metadata() -> RethCliVersionConsts {
+        reth_node_core::reth_version_metadata!()
+    }
 }
 
 /// Re-exported from `reth_node_builder`
@@ -143,11 +148,6 @@ pub mod consensus {
 /// Re-exported from `reth_consensus_common`.
 pub mod consensus_common {
     pub use reth_consensus_common::*;
-}
-
-/// Re-exported from `reth_revm`.
-pub mod revm {
-    pub use reth_revm::*;
 }
 
 /// Re-exported from `reth_tasks`.

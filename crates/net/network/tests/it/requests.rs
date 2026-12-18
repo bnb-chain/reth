@@ -16,8 +16,9 @@ use reth_network_p2p::{
     bodies::client::BodiesClient,
     error::RequestError,
     headers::client::{HeadersClient, HeadersRequest},
-    BlockAccessListsClient,
+    BlockAccessListsClient, ReceiptsClient,
 };
+use reth_primitives_traits::proofs::calculate_transaction_root;
 use reth_provider::{
     test_utils::MockEthProvider, BalStore, BalStoreHandle, InMemoryBalStore, ProviderError,
     ProviderResult, RawBal,
@@ -39,9 +40,10 @@ async fn test_get_body(version: Option<EthVersion>) {
     // request some blocks
     for _ in 0..100 {
         // Set a new random block to the mock storage and request it via the network
-        let block_hash = B256::random();
         let mut block = Block::default();
         block.body.transactions.push(tx_gen.gen_eip4844());
+        block.header.transactions_root = calculate_transaction_root(&block.body.transactions);
+        let block_hash = block.header.hash_slow();
 
         provider.add_block(block_hash, block.clone());
 
@@ -64,9 +66,10 @@ async fn test_get_body_range() {
     let mut block_hashes = Vec::new();
     // add some blocks
     for _ in 0..100 {
-        let block_hash = B256::random();
         let mut block = Block::default();
         block.body.transactions.push(tx_gen.gen_eip4844());
+        block.header.transactions_root = calculate_transaction_root(&block.body.transactions);
+        let block_hash = block.header.hash_slow();
 
         provider.add_block(block_hash, block.clone());
         all_blocks.push(block);
@@ -97,13 +100,13 @@ async fn test_get_header(version: Option<EthVersion>) {
     let fetch0 = net.peers()[0].network().fetch_client().await.unwrap();
     let mut rng = rand::rng();
 
-    let start: u64 = rng.random();
+    let start = rng.random_range(0..=u64::MAX - 99);
     let mut hash = rng.random();
     // request some headers
     for idx in 0..100 {
         // Set a new random header to the mock storage and request it via the network
         let header = Header { number: start + idx, parent_hash: hash, ..Default::default() };
-        hash = rng.random();
+        hash = header.hash_slow();
 
         provider.add_header(hash, header.clone());
 
@@ -207,6 +210,23 @@ async fn test_eth69_get_receipts() {
         assert_eq!(receipts.0[0][0].cumulative_gas_used, 21000);
         assert_eq!(receipts.0[0][1].cumulative_gas_used, 42000);
     }
+}
+
+// Ensures the fetch client picks the eth/70 receipts request for a peer that only advertises
+// eth/71.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_eth71_fetch_client_get_receipts() {
+    let (provider, net) = spawn_testnet(MockEthProvider::default(), Some(EthVersion::Eth71)).await;
+    let hash = add_receipts(&provider, 1);
+
+    let fetch = net.peers()[0].network().fetch_client().await.unwrap();
+    let response = fetch.get_receipts(vec![hash]).await.unwrap().into_data();
+
+    assert!(!response.last_block_incomplete);
+    assert_eq!(response.receipts.len(), 1);
+    assert_eq!(response.receipts[0].len(), 2);
+    assert_eq!(response.receipts[0][0].cumulative_gas_used, 21000);
+    assert_eq!(response.receipts[0][1].cumulative_gas_used, 42000);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -341,6 +361,22 @@ async fn test_eth70_fetch_client_rejects_default_block_access_lists_request() {
     assert_eq!(err, RequestError::UnsupportedCapability);
 }
 
+// Ensures a receipts request is rejected locally when its variant doesn't match the negotiated eth
+// version.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_eth70_rejects_eth69_get_receipts_request() {
+    let (_, net) = spawn_testnet(MockEthProvider::default(), Some(EthVersion::Eth70)).await;
+    let [peer0, peer1] = net.peers_array();
+
+    let request = GetReceipts(vec![B256::random()]);
+    let err = peer0
+        .request(*peer1.peer_id(), |response| PeerRequest::GetReceipts69 { request, response })
+        .await
+        .unwrap_err();
+
+    assert_eq!(err, RequestError::UnsupportedCapability);
+}
+
 /// Spawns two connected peers that serve requests from `provider`, speaking only `version` if set.
 async fn spawn_testnet(
     provider: MockEthProvider,
@@ -369,16 +405,16 @@ fn bal_provider(bal_store: impl BalStore) -> MockEthProvider {
     provider
 }
 
-/// Adds a chain of 100 headers with random hashes to the provider, returning the number of the
+/// Adds a chain of 100 headers with content-derived hashes, returning the number of the
 /// first header and the sealed headers.
 fn add_header_chain(provider: &MockEthProvider) -> (u64, Vec<Sealed<Header>>) {
     let mut rng = rand::rng();
-    let start: u64 = rng.random();
+    let start = rng.random_range(0..=u64::MAX - 99);
     let mut hash = rng.random();
     let headers = (0..100)
         .map(|idx| {
             let header = Header { number: start + idx, parent_hash: hash, ..Default::default() };
-            hash = rng.random();
+            hash = header.hash_slow();
             provider.add_header(hash, header.clone());
             header.seal(hash)
         })

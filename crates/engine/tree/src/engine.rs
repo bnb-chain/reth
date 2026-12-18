@@ -5,12 +5,15 @@ use crate::{
     chain::{ChainHandler, FromOrchestrator, HandlerEvent},
     download::{BlockDownloader, DownloadAction, DownloadOutcome},
 };
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Set, B256};
-use crossbeam_channel::Sender;
+use alloy_rpc_types_engine::ForkchoiceState;
 use futures::{Stream, StreamExt};
-use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineEvent};
+use reth_concurrency::sync::channel::Sender;
+use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineEvent, OnForkChoiceUpdated};
+use reth_errors::ProviderResult;
 use reth_ethereum_primitives::EthPrimitives;
-use reth_network_p2p::full_block::SealedBlockWithAccessList;
+use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadTypes};
 use reth_primitives_traits::{Block, NodePrimitives};
 use std::{
@@ -118,9 +121,15 @@ where
 
             // advance the downloader
             if let Poll::Ready(outcome) = self.downloader.poll(cx) {
-                if let DownloadOutcome::Blocks(blocks) = outcome {
+                match outcome {
                     // delegate the downloaded blocks to the handler
-                    self.handler.on_event(FromEngine::DownloadedBlocks(blocks));
+                    DownloadOutcome::Blocks(blocks) => {
+                        self.handler.on_event(FromEngine::DownloadedBlocks(blocks))
+                    }
+                    DownloadOutcome::StartNumberMismatch(mismatch) => {
+                        self.handler.on_event(FromEngine::StartNumberMismatch(mismatch))
+                    }
+                    DownloadOutcome::NewDownloadStarted { .. } => {}
                 }
                 continue
             }
@@ -256,6 +265,20 @@ pub enum EngineApiRequest<T: PayloadTypes, N: NodePrimitives> {
     Beacon(BeaconEngineMessage<T>),
     /// Request to insert an already executed block, e.g. via payload building.
     InsertExecutedBlock(BuiltPayloadExecutedBlock<N>),
+    /// Index a locally executed block and apply a prepared forkchoice without an intervening
+    /// Engine message. Parlia/CL fork selection remains the caller's responsibility.
+    InsertExecutedBlockAndForkchoice {
+        /// Block and execution results to retain, even when the prepared choice is stale.
+        payload: BuiltPayloadExecutedBlock<N>,
+        /// Prepared head/safe/finalized selection; head need not equal the inserted block.
+        state: ForkchoiceState,
+        /// Canonical head against which the caller made its fork selection.
+        expected_head: B256,
+        /// In-process trace context for both insertion and forkchoice.
+        cause: tracing::Span,
+        /// One final result; dropping this receiver does not cancel queued mutations.
+        tx: oneshot::Sender<ProviderResult<LocalBlockOutcome>>,
+    },
     /// Asks whether the engine knows the block with this hash, answered after every request
     /// sent before it on the same channel has been handled.
     ///
@@ -277,9 +300,49 @@ impl<T: PayloadTypes, N: NodePrimitives> Display for EngineApiRequest<T, N> {
             Self::InsertExecutedBlock(payload) => {
                 write!(f, "InsertExecutedBlock({:?})", payload.recovered_block.num_hash())
             }
+            Self::InsertExecutedBlockAndForkchoice { payload, .. } => {
+                write!(
+                    f,
+                    "InsertExecutedBlockAndForkchoice({:?})",
+                    payload.recovered_block.num_hash()
+                )
+            }
             Self::IsBlockKnown { hash, .. } => write!(f, "IsBlockKnown({hash})"),
         }
     }
+}
+
+/// Result of a local combined import. Indexing is not a database transaction or a durability
+/// guarantee; a valid indexed block is retained if forkchoice is stale or rejected.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The local handoff returns one complete forkchoice snapshot inline, avoiding an allocation per built block."
+)]
+pub enum LocalBlockOutcome {
+    /// The executed insertion was skipped and the exact hash is not known.
+    NotRetained,
+    /// The prepared selection must be recomputed against this exact current head.
+    StaleHead {
+        /// Canonical head observed by the Engine after indexing.
+        actual_head: BlockNumHash,
+    },
+    /// The request conflicts with already-established finality at the same height.
+    FinalityConflict,
+    /// Full FCU processing completed. Only VALID plus the expected actual head establishes
+    /// canonical success; SYNCING is deferred and may still drive downloads/backfill.
+    Forkchoice {
+        /// Existing Engine FCU status/error, with no payload attributes.
+        outcome: OnForkChoiceUpdated,
+        /// Effective state, possibly retaining newer compatible Engine finality.
+        state: ForkchoiceState,
+        /// Actual canonical head when the request finished.
+        canonical_head: BlockNumHash,
+        /// Actual finalized marker, rather than the caller's speculative metric value.
+        finalized: Option<BlockNumHash>,
+        /// Actual safe marker; legitimate unfinalized reorgs may change this marker.
+        safe: Option<BlockNumHash>,
+    },
 }
 
 impl<T: PayloadTypes, N: NodePrimitives> From<BeaconEngineMessage<T>> for EngineApiRequest<T, N> {
@@ -337,6 +400,8 @@ pub enum FromEngine<Req, B: Block> {
     },
     /// Downloaded blocks from the network.
     DownloadedBlocks(Vec<SealedBlockWithAccessList<B>>),
+    /// A range download ended because its start header is not at the requested block number.
+    StartNumberMismatch(StartNumberMismatch<B::Header>),
 }
 
 impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
@@ -348,6 +413,9 @@ impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
             }
             Self::DownloadedBlocks(blocks) => {
                 write!(f, "DownloadedBlocks({} blocks)", blocks.len())
+            }
+            Self::StartNumberMismatch(mismatch) => {
+                write!(f, "StartNumberMismatch({:?})", mismatch.header.num_hash())
             }
         }
     }
@@ -380,8 +448,9 @@ pub enum DownloadRequest {
     },
     /// Download the given range of blocks.
     BlockRange {
-        /// The hash of the highest block of the range.
-        hash: B256,
+        /// The highest block of the range. If the header at `start.hash` has another number, the
+        /// download ends with [`DownloadOutcome::StartNumberMismatch`].
+        start: BlockNumHash,
         /// The number of blocks to download.
         count: u64,
         /// Whether to also attempt to download the blocks' access lists.
@@ -400,9 +469,9 @@ impl DownloadRequest {
         Self::BlockSet { hashes, access_lists: false }
     }
 
-    /// Returns a [`DownloadRequest`] for the given range of blocks.
-    pub const fn block_range(hash: B256, count: u64) -> Self {
-        Self::BlockRange { hash, count, access_lists: false }
+    /// Returns a [`DownloadRequest`] for `count` blocks, from `start` down.
+    pub const fn block_range(start: BlockNumHash, count: u64) -> Self {
+        Self::BlockRange { start, count, access_lists: false }
     }
 
     /// Configures whether the download should also attempt to fetch the blocks' access lists.
@@ -425,7 +494,7 @@ mod handoff_tests {
 
     #[test]
     fn handoff_timestamps_preserve_request_order_and_payload() {
-        let (to_tree, received) = crossbeam_channel::unbounded();
+        let (to_tree, received) = reth_concurrency::sync::channel::unbounded();
         let (_events, from_tree) = tokio::sync::mpsc::unbounded_channel();
         let mut handler = EngineApiRequestHandler::<u64, EthPrimitives>::new(to_tree, from_tree);
         let before = Instant::now();

@@ -4,7 +4,7 @@ use super::{
     worker::{BalWorkerError, BalWorkerOutput},
     BalExecutionError,
 };
-use crossbeam_channel::Receiver;
+use reth_concurrency::sync::channel::Receiver;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OrderedWorkerOutputError {
@@ -131,9 +131,10 @@ mod tests {
     use super::*;
     use crate::tree::payload_processor::bal::BalExecutionError;
     use alloy_primitives::Address;
+    use reth_concurrency::sync::channel;
 
     fn output(index: usize, result: u64) -> BalWorkerOutput<u64> {
-        BalWorkerOutput { index, signer: Address::ZERO, tx_gas_limit: 0, result }
+        BalWorkerOutput { index, signer: Address::ZERO, tx_gas_limit: 21_000, result }
     }
 
     fn expect_err_contains<R>(
@@ -146,9 +147,9 @@ mod tests {
         assert!(err.to_string().contains(text), "expected `{err}` to contain `{text}`");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn yields_outputs_in_transaction_order() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         tx.send(Ok(output(2, 20))).unwrap();
         tx.send(Ok(output(0, 0))).unwrap();
         tx.send(Ok(output(1, 10))).unwrap();
@@ -161,11 +162,11 @@ mod tests {
         assert_eq!(results, vec![0, 10, 20]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn forwards_worker_errors_and_then_stops() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         tx.send(Err(BalWorkerError::Setup(BalExecutionError::Execution(
-            alloy_evm::block::BlockExecutionError::msg("worker failed"),
+            reth_evm::BlockExecutionError::msg("worker failed"),
         ))))
         .unwrap();
         drop(tx);
@@ -176,18 +177,18 @@ mod tests {
         assert!(outputs.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn orders_recovery_and_execution_errors_by_transaction_index() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         tx.send(Err(BalWorkerError::Execution {
             tx_index: 2,
             tx_gas_limit: 42,
-            source: alloy_evm::block::BlockExecutionError::msg("bal miss"),
+            source: reth_evm::BlockExecutionError::msg("bal miss"),
         }))
         .unwrap();
         tx.send(Err(BalWorkerError::Transaction {
             tx_index: 1,
-            source: std::io::Error::other("sig fail").into(),
+            source: evm2::AnyError::new(std::io::Error::other("sig fail")),
         }))
         .unwrap();
         tx.send(Ok(output(0, 0))).unwrap();
@@ -200,9 +201,9 @@ mod tests {
         assert!(outputs.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn rejects_closed_channel_before_all_outputs_arrive() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         drop(tx);
 
         let mut outputs = ordered_worker_outputs::<u64>(&rx, 1);
@@ -211,10 +212,10 @@ mod tests {
         assert!(outputs.next().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "out-of-bounds transaction index")]
     fn panics_on_out_of_bounds_index() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         tx.send(Ok(output(1, 10))).unwrap();
         drop(tx);
 
@@ -222,10 +223,10 @@ mod tests {
         let _ = outputs.next();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "duplicate transaction index")]
     fn panics_on_duplicate_pending_index() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         tx.send(Ok(output(1, 10))).unwrap();
         tx.send(Ok(output(1, 11))).unwrap();
         drop(tx);
@@ -234,10 +235,10 @@ mod tests {
         let _ = outputs.next();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "duplicate transaction index")]
     fn panics_on_duplicate_already_yielded_index() {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel::unbounded();
         tx.send(Ok(output(0, 0))).unwrap();
         tx.send(Ok(output(0, 1))).unwrap();
         drop(tx);

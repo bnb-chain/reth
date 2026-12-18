@@ -4,18 +4,17 @@
 #[global_allocator]
 static ALLOC: reth_cli_util::allocator::Allocator = reth_cli_util::allocator::new_allocator();
 
-mod evm;
 mod evm_config;
 
+use alloy_consensus::Header;
 use alloy_primitives::Bytes;
 use alloy_rpc_types::engine::ExecutionData;
 use clap::Parser;
 use evm_config::{BbEvmConfig, BigBlockData};
-use reth_chainspec::{ChainSpec, EthereumHardforks};
+use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks};
 use reth_consensus::noop::NoopConsensus;
 use reth_ethereum_cli::{chainspec::EthereumChainSpecParser, interface::Cli};
 use reth_ethereum_primitives::{Block, EthPrimitives};
-use reth_evm_ethereum::EthEvmConfig;
 use reth_node_api::{
     AddOnsContext, FullNodeComponents, NewPayloadError, NodeTypes, PayloadTypes, PayloadValidator,
 };
@@ -29,11 +28,12 @@ use reth_node_builder::{
 };
 use reth_node_core::args::DefaultEngineValues;
 use reth_node_ethereum::{
-    EthPayloadTypes, EthereumEngineValidator, EthereumEthApiBuilder, EthereumNetworkBuilder,
-    EthereumNode, EthereumPayloadBuilder, EthereumPoolBuilder,
+    EthPayloadTypes, EthereumEngineValidator, EthereumEthApiBuilder, EthereumExecutorBuilder,
+    EthereumNetworkBuilder, EthereumNode, EthereumPayloadBuilder, EthereumPoolBuilder,
 };
 use reth_primitives_traits::SealedBlock;
 use reth_provider::EthStorage;
+use std::sync::Arc;
 use tracing::info;
 
 #[derive(Debug, Clone, Default)]
@@ -79,12 +79,20 @@ impl PayloadValidator<BbPayloadTypes> for BbEngineValidator {
     fn convert_payload_to_block(
         &self,
         payload: BigBlockData<ExecutionData>,
-    ) -> Result<SealedBlock<Block>, NewPayloadError> {
+    ) -> Result<Arc<SealedBlock<Block>>, NewPayloadError> {
+        if payload.env_switches.is_empty() {
+            return Err(NewPayloadError::other(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "big-block payload has no environment segments",
+            )))
+        }
+
         let mut blocks = payload
             .env_switches
             .into_iter()
             .map(|data| {
                 PayloadValidator::<EthPayloadTypes>::convert_payload_to_block(&self.inner, data)
+                    .map(Arc::unwrap_or_clone)
             })
             .collect::<Result<Vec<SealedBlock<Block>>, NewPayloadError>>()?;
 
@@ -112,7 +120,7 @@ impl PayloadValidator<BbPayloadTypes> for BbEngineValidator {
             .collect();
 
         // Use `new_unchecked` to preserve the hash
-        Ok(SealedBlock::new_unchecked(block, hash))
+        Ok(Arc::new(SealedBlock::new_unchecked(block, hash)))
     }
 }
 
@@ -130,7 +138,7 @@ where
     Node: FullNodeTypes<
         Types: NodeTypes<
             ChainSpec: reth_ethereum_forks::Hardforks
-                           + alloy_evm::eth::spec::EthExecutorSpec
+                           + EthChainSpec<Header = Header>
                            + EthereumHardforks,
             Primitives = EthPrimitives,
         >,
@@ -139,7 +147,7 @@ where
     type EVM = BbEvmConfig<<Node::Types as NodeTypes>::ChainSpec>;
 
     async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
-        Ok(BbEvmConfig::new(EthEvmConfig::new(ctx.chain_spec())))
+        Ok(BbEvmConfig::new(EthereumExecutorBuilder::default().build_evm(ctx).await?))
     }
 }
 
@@ -214,7 +222,20 @@ where
 // ---------------------------------------------------------------------------
 
 fn main() {
+    #[cfg(feature = "jit")]
+    match reth_node_ethereum::node::maybe_run_jit_helper() {
+        Ok(std::ops::ControlFlow::Break(())) => return,
+        Ok(std::ops::ControlFlow::Continue(())) => {}
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            std::process::exit(1);
+        }
+    }
+
     reth_cli_util::sigsegv_handler::install();
+
+    reth_node_core::version::try_init_version_metadata(reth_node_core::reth_version_metadata!())
+        .expect("version metadata is set once, before anything reads it");
 
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };

@@ -16,10 +16,14 @@ use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{
     keccak256,
     map::{AddressMap, B256Map, HashMap},
-    Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
+    Address, BlockHash, BlockNumber, Bytes, Sealable, StorageKey, StorageValue, TxHash, TxNumber,
+    B256, U256,
 };
 use parking_lot::Mutex;
-use reth_chain_state::{CanonStateNotifications, CanonStateSubscriptions, ExecutedBlock};
+use reth_chain_state::{
+    CanonStateNotifications, CanonStateSubscriptions, ChainInfoTracker, ExecutedBlock,
+    ForkChoiceNotifications, ForkChoiceSubscriptions,
+};
 use reth_chainspec::{ChainInfo, EthChainSpec};
 use reth_db::transaction::DbTx;
 use reth_db_api::{
@@ -36,21 +40,21 @@ use reth_prune_types::{PruneCheckpoint, PruneModes, PruneSegment};
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_storage_api::{
     BlockBodyIndicesProvider, BytecodeReader, DBProvider, DatabaseProviderFactory, DbTxProvider,
-    HashedPostStateProvider, HistoryInfo, HistoryReader, NodePrimitivesProvider,
-    StageCheckpointReader, StateProofProvider, StorageChangeSetReader, StorageRootProvider,
-    StorageSettingsCache,
+    DurableBlockReader, HashedPostStateProvider, HistoryInfo, HistoryReader,
+    NodePrimitivesProvider, StageCheckpointReader, StateProofProvider, StorageChangeSetReader,
+    StorageRootProvider, StorageSettingsCache,
 };
 use reth_storage_errors::provider::{ConsistentViewError, ProviderError, ProviderResult};
 use reth_trie::{
-    updates::TrieUpdates, AccountProof, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, StorageMultiProof, StorageProof, TrieInput,
+    updates::TrieUpdates, AccountProof, HashedPostState, HashedStorage, StorageMultiProof,
+    StorageProof,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Debug,
     ops::{RangeBounds, RangeInclusive},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -64,6 +68,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     pub blocks: Arc<Mutex<B256Map<T::Block>>>,
     /// Local header store
     pub headers: Arc<Mutex<B256Map<<T::Block as Block>::Header>>>,
+    /// Exact-hash total difficulties supplied by tests.
+    pub header_tds: Arc<Mutex<B256Map<U256>>>,
     /// Local receipt store indexed by block number
     pub receipts: Arc<Mutex<HashMap<BlockNumber, Vec<T::Receipt>>>>,
     /// Local account store
@@ -76,6 +82,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     pub block_body_indices: Arc<Mutex<HashMap<BlockNumber, StoredBlockBodyIndices>>>,
     /// Local stage checkpoints
     stage_checkpoints: Arc<Mutex<HashMap<StageId, StageCheckpoint>>>,
+    /// Override for the next chain head lookup.
+    next_chain_info: Arc<Mutex<Option<ChainInfo>>>,
     /// The engine's pending block, if any
     pending_block_num_hash: Arc<Mutex<Option<BlockNumHash>>>,
     /// Local BAL store handle
@@ -100,8 +108,12 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     snap_account_proof: Arc<Mutex<Option<Vec<Bytes>>>>,
     /// Storage proof returned to snap handler tests.
     snap_storage_proof: Arc<Mutex<Option<Vec<Bytes>>>>,
+    /// Fork choice state and notifications for RPC tests.
+    pub chain_info_tracker: ChainInfoTracker<T>,
     tx: TxMock,
     prune_modes: Arc<PruneModes>,
+    /// The earliest block whose history has not expired.
+    earliest_block_number: Arc<AtomicU64>,
 }
 
 /// Optional mock account entries paired with why the range ended.
@@ -127,12 +139,14 @@ where
         Self {
             blocks: self.blocks.clone(),
             headers: self.headers.clone(),
+            header_tds: self.header_tds.clone(),
             receipts: self.receipts.clone(),
             accounts: self.accounts.clone(),
             chain_spec: self.chain_spec.clone(),
             state_roots: self.state_roots.clone(),
             block_body_indices: self.block_body_indices.clone(),
             stage_checkpoints: self.stage_checkpoints.clone(),
+            next_chain_info: self.next_chain_info.clone(),
             pending_block_num_hash: self.pending_block_num_hash.clone(),
             bal_store: self.bal_store.clone(),
             database_provider_available: self.database_provider_available.clone(),
@@ -145,8 +159,10 @@ where
             snap_storage_range_requests: self.snap_storage_range_requests.clone(),
             snap_account_proof: self.snap_account_proof.clone(),
             snap_storage_proof: self.snap_storage_proof.clone(),
+            chain_info_tracker: self.chain_info_tracker.clone(),
             tx: self.tx.clone(),
             prune_modes: self.prune_modes.clone(),
+            earliest_block_number: self.earliest_block_number.clone(),
         }
     }
 }
@@ -157,12 +173,14 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
         Self {
             blocks: Default::default(),
             headers: Default::default(),
+            header_tds: Default::default(),
             receipts: Default::default(),
             accounts: Default::default(),
             chain_spec: Arc::new(reth_chainspec::ChainSpecBuilder::mainnet().build()),
             state_roots: Default::default(),
             block_body_indices: Default::default(),
             stage_checkpoints: Default::default(),
+            next_chain_info: Default::default(),
             pending_block_num_hash: Default::default(),
             bal_store: Default::default(),
             database_provider_available: Default::default(),
@@ -175,8 +193,14 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             snap_storage_range_requests: Default::default(),
             snap_account_proof: Default::default(),
             snap_storage_proof: Default::default(),
+            chain_info_tracker: ChainInfoTracker::new(reth_chain_state::ChainInfoHeaders {
+                canonical_head: Default::default(),
+                safe: None,
+                finalized: None,
+            }),
             tx: Default::default(),
             prune_modes: Default::default(),
+            earliest_block_number: Default::default(),
         }
     }
 }
@@ -314,6 +338,11 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         self.block_body_indices.lock().insert(block_number, indices);
     }
 
+    /// Returns this head on the next chain info lookup, then resumes using the stored headers.
+    pub fn set_next_chain_info(&self, info: ChainInfo) {
+        *self.next_chain_info.lock() = Some(info);
+    }
+
     /// Adds a stage checkpoint to the local store.
     pub fn add_stage_checkpoint(&self, id: StageId, checkpoint: StageCheckpoint) {
         self.stage_checkpoints.lock().insert(id, checkpoint);
@@ -329,17 +358,24 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         self.state_roots.lock().push(state_root);
     }
 
+    /// Sets the earliest block whose history has not expired.
+    pub fn set_earliest_block_number(&self, number: BlockNumber) {
+        self.earliest_block_number.store(number, Ordering::Relaxed);
+    }
+
     /// Set chain spec.
     pub fn with_chain_spec<C>(self, chain_spec: C) -> MockEthProvider<T, C> {
         MockEthProvider {
             blocks: self.blocks,
             headers: self.headers,
+            header_tds: self.header_tds,
             receipts: self.receipts,
             accounts: self.accounts,
             chain_spec: Arc::new(chain_spec),
             state_roots: self.state_roots,
             block_body_indices: self.block_body_indices,
             stage_checkpoints: self.stage_checkpoints,
+            next_chain_info: self.next_chain_info,
             pending_block_num_hash: self.pending_block_num_hash,
             bal_store: self.bal_store,
             database_provider_available: self.database_provider_available,
@@ -352,8 +388,10 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             snap_storage_range_requests: self.snap_storage_range_requests,
             snap_account_proof: self.snap_account_proof,
             snap_storage_proof: self.snap_storage_proof,
+            chain_info_tracker: self.chain_info_tracker,
             tx: self.tx,
             prune_modes: self.prune_modes,
+            earliest_block_number: self.earliest_block_number,
         }
     }
 
@@ -877,6 +915,9 @@ impl<T: NodePrimitives, ChainSpec: Send + Sync + 'static> BlockNumReader
     for MockEthProvider<T, ChainSpec>
 {
     fn chain_info(&self) -> ProviderResult<ChainInfo> {
+        if let Some(info) = self.next_chain_info.lock().take() {
+            return Ok(info);
+        }
         let best_block_number = self.best_block_number()?;
         let lock = self.headers.lock();
 
@@ -897,6 +938,10 @@ impl<T: NodePrimitives, ChainSpec: Send + Sync + 'static> BlockNumReader
 
     fn last_block_number(&self) -> ProviderResult<BlockNumber> {
         self.best_block_number()
+    }
+
+    fn earliest_block_number(&self) -> ProviderResult<BlockNumber> {
+        Ok(self.earliest_block_number.load(Ordering::Relaxed))
     }
 
     fn block_number(&self, hash: B256) -> ProviderResult<Option<alloy_primitives::BlockNumber>> {
@@ -926,6 +971,17 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> BlockReader
     for MockEthProvider<T, ChainSpec>
 {
     type Block = T::Block;
+
+    fn block_with_td_by_hash(&self, hash: B256) -> ProviderResult<Option<(Self::Block, U256)>> {
+        if !self.database_provider_available.load(Ordering::Relaxed) {
+            return Err(ConsistentViewError::Syncing { best_block: GotExpected::new(0, 0) }.into());
+        }
+        let Some(block) = self.blocks.lock().get(&hash).cloned() else { return Ok(None) };
+        if block.header().hash_slow() != hash {
+            return Ok(None)
+        }
+        Ok(self.header_tds.lock().get(&hash).copied().map(|td| (block, td)))
+    }
 
     fn find_block_by_hash(
         &self,
@@ -1038,6 +1094,11 @@ impl<T: NodePrimitives, ChainSpec: Send + Sync> AccountReader for MockEthProvide
     }
 }
 
+impl<T: NodePrimitives, ChainSpec: Send + Sync + 'static> DurableBlockReader
+    for MockEthProvider<T, ChainSpec>
+{
+}
+
 impl<T: NodePrimitives, ChainSpec: Send + Sync> StageCheckpointReader
     for MockEthProvider<T, ChainSpec>
 {
@@ -1083,21 +1144,9 @@ where
         Ok(self.state_roots.lock().pop().unwrap_or_default())
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> ProviderResult<B256> {
-        Ok(self.state_roots.lock().pop().unwrap_or_default())
-    }
-
     fn state_root_with_updates(
         &self,
         _state: HashedPostState,
-    ) -> ProviderResult<(B256, TrieUpdates)> {
-        let state_root = self.state_roots.lock().pop().unwrap_or_default();
-        Ok((state_root, Default::default()))
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        _input: TrieInput,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         let state_root = self.state_roots.lock().pop().unwrap_or_default();
         Ok((state_root, Default::default()))
@@ -1141,21 +1190,8 @@ where
     T: NodePrimitives,
     ChainSpec: Send + Sync,
 {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        address: Address,
-        _slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
+    fn proof(&self, address: Address, _slots: &[B256]) -> ProviderResult<AccountProof> {
         Ok(AccountProof::new(address))
-    }
-
-    fn multiproof(
-        &self,
-        _input: TrieInput,
-        _targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        Ok(MultiProof::default())
     }
 
     fn multiproof_v2(
@@ -1168,7 +1204,6 @@ where
 
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
@@ -1181,7 +1216,7 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> HashedPostStateProvid
 {
     fn hashed_post_state(
         &self,
-        _bundle_state: &revm::database::BundleState,
+        _bundle_state: &reth_trie::bundle_state::BundleState,
     ) -> ProviderResult<HashedPostState> {
         Ok(HashedPostState::default())
     }
@@ -1374,6 +1409,24 @@ impl<T: NodePrimitives, ChainSpec: Send + Sync> StateReader for MockEthProvider<
         _block: BlockNumber,
     ) -> ProviderResult<Option<ExecutionOutcome<Self::Receipt>>> {
         Ok(None)
+    }
+}
+
+impl<T: NodePrimitives, ChainSpec: Send + Sync> ForkChoiceSubscriptions
+    for MockEthProvider<T, ChainSpec>
+{
+    type Header = T::BlockHeader;
+
+    fn subscribe_safe_block(&self) -> ForkChoiceNotifications<Self::Header> {
+        ForkChoiceNotifications(self.chain_info_tracker.subscribe_safe_block())
+    }
+
+    fn subscribe_finalized_block(&self) -> ForkChoiceNotifications<Self::Header> {
+        ForkChoiceNotifications(self.chain_info_tracker.subscribe_finalized_block())
+    }
+
+    fn subscribe_finalized_header_hashes(&self) -> broadcast::Receiver<B256> {
+        self.chain_info_tracker.subscribe_finalized_header_hashes()
     }
 }
 

@@ -11,11 +11,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+evm2.workspace = true
 # reth
 reth-chain-state.workspace = true
 reth-chainspec = { workspace = true, optional = true }
 reth-consensus.workspace = true
-reth-db.workspace = true
 reth-engine-primitives = { workspace = true, features = ["std"] }
 reth-execution-cache.workspace = true
 reth-errors.workspace = true
@@ -28,31 +28,28 @@ reth-primitives-traits = { workspace = true, features = ["rayon", "dashmap", "ei
 reth-ethereum-primitives.workspace = true
 reth-provider.workspace = true
 reth-prune.workspace = true
-reth-revm = { workspace = true, features = ["optional-balance-check", "optional-no-base-fee"] }
 reth-stages-api.workspace = true
 reth-storage-overlay = { workspace = true, features = ["rayon"] }
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-trie-parallel.workspace = true
 reth-trie-sparse = { workspace = true, features = ["std", "metrics"] }
 reth-trie.workspace = true
 reth-trie-common.workspace = true
+reth-lru.workspace = true
 
 # triedb
 
 # alloy
-alloy-evm.workspace = true
 alloy-consensus.workspace = true
+alloy-eip7928.workspace = true
 alloy-eips.workspace = true
-alloy-eip7928 = { workspace = true, features = ["rlp"] }
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-rpc-types-engine.workspace = true
 
-revm.workspace = true
-
 # common
 futures.workspace = true
-parking_lot.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros"] }
 
@@ -63,11 +60,9 @@ reth-metrics = { workspace = true, features = ["common"] }
 # misc
 dashmap.workspace = true
 indexmap.workspace = true
-schnellru.workspace = true
-rayon.workspace = true
 tracing.workspace = true
 derive_more.workspace = true
-crossbeam-channel.workspace = true
+derive-where.workspace = true
 
 # optional deps for test-utils
 reth-prune-types = { workspace = true, optional = true }
@@ -95,30 +90,50 @@ reth-testing-utils.workspace = true
 reth-tracing.workspace = true
 reth-node-ethereum.workspace = true
 reth-e2e-test-utils.workspace = true
+reth-concurrency = { workspace = true, features = ["std"] }
 
 assert_matches.workspace = true
 eyre.workspace = true
 proptest.workspace = true
 rand.workspace = true
-rand_08.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 
 [features]
-jemalloc = [
-    "reth-db-common/jemalloc",
-    "reth-provider/jemalloc",
-    "reth-stages?/jemalloc",
-    "reth-trie-common/jemalloc",
+jemalloc = ["reth-db-common/jemalloc", "reth-provider/jemalloc", "reth-stages?/jemalloc", "reth-trie-common/jemalloc"]
+fuzz = [
+    "reth-execution-cache/fuzz",
+    "reth-trie/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-evm/fuzz",
+    "reth-provider/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-tasks/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-trie-parallel/fuzz",
+    "reth-trie-common/fuzz",
+    "reth-trie-sparse/fuzz",
+    "reth-db/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-stages?/fuzz",
+    "reth-static-file?/fuzz",
+    "reth-prune/fuzz",
 ]
 asm-keccak = [
-    "alloy-evm/asm-keccak",
+    "reth-evm/asm-keccak",
     "alloy-primitives/asm-keccak",
-    "reth-db-common/asm-keccak",
     "reth-node-ethereum/asm-keccak",
+    "reth-evm-ethereum/asm-keccak",
+    "evm2/asm-keccak",
+    "reth-db-common/asm-keccak",
     "reth-provider/asm-keccak",
     "reth-stages?/asm-keccak",
     "reth-trie-common/asm-keccak",
-    "revm/asm-keccak",
+]
+portable = [
+    "reth-evm/portable",
+    "reth-node-ethereum/portable",
+    "reth-evm-ethereum/portable",
+    "evm2/portable",
 ]
 test-utils = [
     "reth-chain-state/test-utils",
@@ -132,7 +147,6 @@ test-utils = [
     "reth-provider/test-utils",
     "reth-prune-types",
     "reth-prune-types?/test-utils",
-    "reth-revm/test-utils",
     "reth-stages-api/test-utils",
     "reth-stages/test-utils",
     "reth-static-file",
@@ -144,6 +158,7 @@ test-utils = [
     "reth-ethereum-primitives/test-utils",
     "reth-node-ethereum/test-utils",
     "reth-tasks/test-utils",
+    "reth-concurrency/test-utils",
     "reth-execution-cache/test-utils",
     "reth-evm-ethereum/test-utils",
 ]

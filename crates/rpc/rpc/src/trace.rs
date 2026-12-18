@@ -1,41 +1,42 @@
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::{BlockId, BlockNumHash};
-use alloy_evm::block::calc::{base_block_reward, block_reward, ommer_reward};
 use alloy_primitives::{
     map::{HashMap, HashSet},
     Address, BlockHash, Bytes, B256, U256,
 };
 use alloy_rpc_types_eth::{
     state::{EvmOverrides, StateOverride},
-    BlockOverrides, Index,
+    BlockOverrides,
 };
 use alloy_rpc_types_trace::{
-    filter::TraceFilter,
+    filter::{TraceFilter, TraceFilterBlockOption},
     opcode::{BlockOpcodeGas, TransactionOpcodeGas},
     parity::*,
     tracerequest::TraceCallRequest,
 };
-use async_trait::async_trait;
-use futures::{FutureExt, StreamExt};
-use jsonrpsee::core::RpcResult;
-use reth_chainspec::ChainSpecProvider;
-use reth_primitives_traits::{BlockBody, BlockHeader};
-use reth_rpc_api::TraceApiServer;
-use reth_rpc_convert::RpcTxReq;
-use reth_rpc_eth_api::{
-    helpers::{LoadTransaction, Trace, TraceExt},
-    FromEthApiError, RpcNodeCore,
-};
-use reth_rpc_eth_types::{error::EthApiError, EthConfig};
-use reth_storage_api::{BlockNumReader, BlockReader};
-use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
-use reth_transaction_pool::{PoolPooledTx, PoolTransaction, TransactionPool};
-use revm::DatabaseCommit;
-use revm_inspectors::{
+use evm2::block::ethereum::execution::{base_block_reward, block_reward, ommer_reward};
+use evm2_inspectors::{
     opcode::OpcodeGasInspector,
     storage::StorageInspector,
     tracing::{TracingInspector, TracingInspectorConfig},
 };
+use futures::{FutureExt, StreamExt};
+use jsonrpsee::core::RpcResult;
+use reth_chainspec::ChainSpecProvider;
+use reth_evm::ConfigureEvm;
+use reth_primitives_traits::{BlockBody, BlockHeader};
+use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
+use reth_rpc_convert::RpcTxReq;
+use reth_rpc_eth_api::{
+    helpers::{LoadTransaction, RequestTraceBudget, Trace, TraceExt},
+    BoundedCallMany, FromEthApiError, RpcNodeCore,
+};
+use reth_rpc_eth_types::{
+    cache::db::apply_block_overrides, error::EthApiError, utils::CallManyBudget, EthConfig,
+};
+use reth_storage_api::{BlockNumReader, BlockReader};
+use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
+use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit};
@@ -92,7 +93,7 @@ where
     // tracing methods do _not_ read from mempool, hence no `LoadBlock` trait
     // bound
     Eth: Trace + LoadTransaction + 'static,
-    reth_evm::BlockEnvFor<Eth::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_evm::EvmEnvFor<Eth::Evm>: reth_rpc_eth_types::BlockOverridesExt,
 {
     /// Executes the given call and returns a number of possible traces for it.
     pub async fn trace_call(
@@ -103,14 +104,15 @@ where
         let config = TracingInspectorConfig::from_parity_config(&trace_request.trace_types);
         let overrides =
             EvmOverrides::new(trace_request.state_overrides, trace_request.block_overrides);
-        let mut inspector = TracingInspector::new(config);
         let this = self.clone();
         self.eth_api()
             .spawn_with_call_at(trace_request.call, at, overrides, move |db, evm_env, tx_env| {
-                let res = this.eth_api().inspect(&mut *db, evm_env, tx_env, &mut inspector)?;
+                let inspector = this.eth_api().tracing_inspector(config);
+                let (inspector, res) =
+                    this.eth_api().inspect(&mut *db, evm_env, &tx_env, inspector)?;
                 let trace_res = inspector
                     .into_parity_builder()
-                    .into_trace_results_with_state(&res, &trace_request.trace_types, &db)
+                    .into_trace_results_with_state(&res, &trace_request.trace_types, &mut *db)
                     .map_err(Eth::Error::from_eth_err)?;
                 Ok(trace_res)
             })
@@ -127,22 +129,26 @@ where
     ) -> Result<TraceResults, Eth::Error> {
         let tx = self
             .eth_api()
-            .recover_raw_transaction::<PoolPooledTx<Eth::Pool>>(&tx)?
+            .recover_raw_pooled_transaction(&tx)?
             .map(<Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus);
 
         let (evm_env, at) = self.eth_api().evm_env_at(block_id.unwrap_or_default()).await?;
+        let config = TracingInspectorConfig::from_parity_config(&trace_types);
 
+        let tx_env = self.eth_api().evm_config().tx_env(tx);
         self.eth_api()
-            .spawn_with_state_at_block(at, move |this, mut db| {
-                let mut inspector =
-                    TracingInspector::new(TracingInspectorConfig::from_parity_config(&trace_types));
-                let res = this.inspect(&mut db, evm_env, tx, &mut inspector)?;
-
-                inspector
-                    .into_parity_builder()
-                    .into_trace_results_with_state(&res, &trace_types, &db)
-                    .map_err(Eth::Error::from_eth_err)
-            })
+            .spawn_trace_at_with_state(
+                evm_env,
+                tx_env,
+                config,
+                at,
+                move |inspector, res, mut db| {
+                    inspector
+                        .into_parity_builder()
+                        .into_trace_results_with_state(&res, &trace_types, &mut db)
+                        .map_err(Eth::Error::from_eth_err)
+                },
+            )
             .await
     }
 
@@ -154,33 +160,50 @@ where
         &self,
         calls: Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>,
         block_id: Option<BlockId>,
+        overrides: EvmOverrides,
     ) -> Result<Vec<TraceResults>, Eth::Error> {
+        let mut budget = CallManyBudget::new(calls.len(), self.eth_api().call_gas_limit())?;
         let at = block_id.unwrap_or_default();
         let (evm_env, at) = self.eth_api().evm_env_at(at).await?;
 
         // execute all transactions on top of each other and record the traces
         self.eth_api()
             .spawn_with_state_at_block(at, move |eth_api, mut db| {
+                let mut evm_env = evm_env;
+                // The calls share one trace byte budget, since they share one response.
+                let trace_budget = RequestTraceBudget::new(eth_api.trace_limits());
                 let mut results = Vec::with_capacity(calls.len());
                 let mut calls = calls.into_iter().peekable();
+                // Both overrides apply once, before the first call: the block override to the
+                // environment every call starts from, the state override to the shared state.
+                let EvmOverrides { state: mut state_overrides, block: block_overrides } = overrides;
+                if let Some(block_overrides) = block_overrides {
+                    apply_block_overrides(*block_overrides, &mut db, &mut evm_env);
+                }
 
                 while let Some((call, trace_types)) = calls.next() {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
-                    let (evm_env, tx_env) = eth_api.prepare_call_env(
+                    let (evm_env, mut tx_env) = eth_api.prepare_call_env(
                         evm_env.clone(),
                         call,
                         &mut db,
-                        Default::default(),
+                        EvmOverrides::state(state_overrides.take()),
                     )?;
+                    budget.admit(&mut tx_env)?;
                     let config = TracingInspectorConfig::from_parity_config(&trace_types);
-                    let mut inspector = TracingInspector::new(config);
-                    let res = eth_api.inspect(&mut db, evm_env, tx_env, &mut inspector)?;
+                    let inspector =
+                        TracingInspector::new(config).with_limits(trace_budget.limits());
+                    let (inspector, res) = eth_api
+                        .inspect(&mut db, evm_env, &tx_env, inspector)
+                        .map_err(|err| budget.map_call_err(err))?;
+                    budget.charge(&res.result)?;
+                    trace_budget.charge(inspector.recorded_bytes());
 
                     let trace_res = inspector
                         .into_parity_builder()
-                        .into_trace_results_with_state(&res, &trace_types, &db)
+                        .into_trace_results_with_state(&res, &trace_types, &mut db)
                         .map_err(Eth::Error::from_eth_err)?;
 
                     results.push(trace_res);
@@ -188,7 +211,7 @@ where
                     // need to apply the state changes of this call before executing the
                     // next call
                     if calls.peek().is_some() {
-                        db.commit(res.state)
+                        db.commit_pending(&res.pending_state)
                     }
                 }
 
@@ -205,10 +228,10 @@ where
     ) -> Result<Option<TraceResultsWithTransactionHash>, Eth::Error> {
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
         self.eth_api()
-            .spawn_trace_transaction_in_block(hash, config, move |_, inspector, res, db| {
+            .spawn_trace_transaction_in_block(hash, config, move |_, inspector, res, mut db| {
                 let trace_res = inspector
                     .into_parity_builder()
-                    .into_trace_results_with_state(&res, &trace_types, &db)
+                    .into_trace_results_with_state(&res, &trace_types, &mut db)
                     .map_err(Eth::Error::from_eth_err)?;
                 Ok(TraceResultsWithTransactionHash {
                     transaction_hash: hash,
@@ -314,7 +337,7 @@ where
             return None
         }
 
-        base_block_reward(self.provider().chain_spec(), header.number())
+        base_block_reward(&self.provider().chain_spec(), header.number())
     }
 
     /// Extracts the reward traces for the given block:
@@ -363,7 +386,7 @@ where
     // tracing methods read from mempool, hence `LoadBlock` trait bound via
     // `TraceExt`
     Eth: TraceExt + 'static,
-    reth_evm::BlockEnvFor<Eth::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_evm::EvmEnvFor<Eth::Evm>: reth_rpc_eth_types::BlockOverridesExt,
 {
     /// Returns all transaction traces that match the given filter.
     ///
@@ -375,7 +398,21 @@ where
     ) -> Result<Vec<LocalizedTransactionTrace>, Eth::Error> {
         // We'll reuse the matcher across multiple blocks that are traced in parallel
         let matcher = Arc::new(filter.matcher());
-        let TraceFilter { from_block, to_block, mut after, count, .. } = filter;
+        let (from_block, to_block) = match filter
+            .block_option()
+            .map_err(|err| EthApiError::InvalidParams(err.to_string()))?
+        {
+            TraceFilterBlockOption::Range { from_block, to_block } => (from_block, to_block),
+            TraceFilterBlockOption::AtBlockHash(hash) => {
+                let number = self
+                    .provider()
+                    .block_number(hash)
+                    .map_err(Eth::Error::from_eth_err)?
+                    .ok_or(EthApiError::HeaderNotFound(hash.into()))?;
+                (Some(number), Some(number))
+            }
+        };
+        let TraceFilter { mut after, count, .. } = filter;
 
         let latest_block = self.provider().best_block_number().map_err(Eth::Error::from_eth_err)?;
         let start = from_block.unwrap_or(latest_block);
@@ -452,7 +489,7 @@ where
                                 Some(block.clone()),
                                 None,
                                 TracingInspectorConfig::default_parity(),
-                                move |tx_info, mut ctx| {
+                                move |tx_info, ctx| {
                                     // Keep the block replay permit inside the spawned replay task.
                                     let _block_replay_permit = &permit;
                                     let mut traces = ctx
@@ -535,7 +572,7 @@ where
                 block_id,
                 Some(block.clone()),
                 TracingInspectorConfig::default_parity(),
-                |tx_info, mut ctx| {
+                |tx_info, ctx| {
                     let traces = ctx
                         .take_inspector()
                         .into_parity_builder()
@@ -566,21 +603,20 @@ where
         block_id: BlockId,
         trace_types: HashSet<TraceType>,
     ) -> Result<Option<Vec<TraceResultsWithTransactionHash>>, Eth::Error> {
+        let Some(block) = self.eth_api().recovered_block(block_id).await? else {
+            return Err(EthApiError::HeaderNotFound(block_id).into());
+        };
+
         self.eth_api()
             .trace_block_with(
                 block_id,
-                None,
+                Some(block),
                 TracingInspectorConfig::from_parity_config(&trace_types),
-                move |tx_info, mut ctx| {
+                move |tx_info, ctx| {
                     let full_trace = ctx
-                        .take_inspector()
+                        .inspector
                         .into_parity_builder()
-                        .into_trace_results_with_state_parts(
-                            &ctx.result,
-                            ctx.state,
-                            &trace_types,
-                            &ctx.db,
-                        )
+                        .into_trace_results_with_state(ctx.result, &trace_types, ctx.db)
                         .map_err(Eth::Error::from_eth_err)?;
 
                     let trace = TraceResultsWithTransactionHash {
@@ -647,7 +683,7 @@ where
                 block_id,
                 Some(block.clone()),
                 StorageInspector::default,
-                move |tx_info, mut ctx| {
+                move |tx_info, ctx| {
                     let unique_loads = ctx.inspector.unique_loads();
                     let warm_loads = ctx.inspector.warm_loads();
                     let trace = TransactionStorageAccess {
@@ -700,11 +736,10 @@ fn apply_trace_filter_pagination(
     None
 }
 
-#[async_trait]
 impl<Eth> TraceApiServer<RpcTxReq<Eth::NetworkTypes>> for TraceApi<Eth>
 where
     Eth: TraceExt + 'static,
-    reth_evm::BlockEnvFor<Eth::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_evm::EvmEnvFor<Eth::Evm>: reth_rpc_eth_types::BlockOverridesExt,
 {
     /// Executes the given call and returns a number of possible traces for it.
     ///
@@ -720,17 +755,26 @@ where
         let _permit = self.acquire_trace_permit().await;
         let request =
             TraceCallRequest { call, trace_types, block_id, state_overrides, block_overrides };
-        Ok(Self::trace_call(self, request).await.map_err(Into::into)?)
+        Self::trace_call(self, request).await.map_err(Into::into)
     }
 
     /// Handler for `trace_callMany`
     async fn trace_call_many(
         &self,
-        calls: Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>,
+        calls: BoundedCallMany<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
         block_id: Option<BlockId>,
+        state_overrides: Option<StateOverride>,
+        block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Vec<TraceResults>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::trace_call_many(self, calls, block_id).await.map_err(Into::into)?)
+        Self::trace_call_many(
+            self,
+            calls.0,
+            block_id,
+            EvmOverrides::new(state_overrides, block_overrides),
+        )
+        .await
+        .map_err(Into::into)
     }
 
     /// Handler for `trace_rawTransaction`
@@ -741,9 +785,7 @@ where
         block_id: Option<BlockId>,
     ) -> RpcResult<TraceResults> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::trace_raw_transaction(self, data, trace_types, block_id)
-            .await
-            .map_err(Into::into)?)
+        Self::trace_raw_transaction(self, data, trace_types, block_id).await.map_err(Into::into)
     }
 
     /// Handler for `trace_replayBlockTransactions`
@@ -753,9 +795,7 @@ where
         trace_types: HashSet<TraceType>,
     ) -> RpcResult<Option<Vec<TraceResultsWithTransactionHash>>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::replay_block_transactions(self, block_id, trace_types)
-            .await
-            .map_err(Into::into)?)
+        Self::replay_block_transactions(self, block_id, trace_types).await.map_err(Into::into)
     }
 
     /// Handler for `trace_replayTransaction`
@@ -765,7 +805,7 @@ where
         trace_types: HashSet<TraceType>,
     ) -> RpcResult<Option<TraceResultsWithTransactionHash>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::replay_transaction(self, transaction, trace_types).await.map_err(Into::into)?)
+        Self::replay_transaction(self, transaction, trace_types).await.map_err(Into::into)
     }
 
     /// Handler for `trace_block`
@@ -774,7 +814,7 @@ where
         block_id: BlockId,
     ) -> RpcResult<Option<Vec<LocalizedTransactionTrace>>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::trace_block(self, block_id).await.map_err(Into::into)?)
+        Self::trace_block(self, block_id).await.map_err(Into::into)
     }
 
     /// Handler for `trace_filter`
@@ -784,20 +824,19 @@ where
     /// # Limitations
     /// This currently requires block filter fields, since reth does not have address indices yet.
     async fn trace_filter(&self, filter: TraceFilter) -> RpcResult<Vec<LocalizedTransactionTrace>> {
-        Ok(Self::trace_filter(self, filter).await.map_err(Into::into)?)
+        Self::trace_filter(self, filter).await.map_err(Into::into)
     }
 
-    /// Returns transaction trace at given index.
     /// Handler for `trace_get`
     async fn trace_get(
         &self,
         hash: B256,
-        indices: Vec<Index>,
+        indices: Vec<TraceAddressIndex>,
     ) -> RpcResult<Option<LocalizedTransactionTrace>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::trace_get(self, hash, indices.into_iter().map(Into::into).collect())
+        Self::trace_get(self, hash, indices.into_iter().map(Into::into).collect())
             .await
-            .map_err(Into::into)?)
+            .map_err(Into::into)
     }
 
     /// Handler for `trace_transaction`
@@ -806,7 +845,7 @@ where
         hash: B256,
     ) -> RpcResult<Option<Vec<LocalizedTransactionTrace>>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::trace_transaction(self, hash).await.map_err(Into::into)?)
+        Self::trace_transaction(self, hash).await.map_err(Into::into)
     }
 
     /// Handler for `trace_transactionOpcodeGas`
@@ -815,13 +854,13 @@ where
         tx_hash: B256,
     ) -> RpcResult<Option<TransactionOpcodeGas>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::trace_transaction_opcode_gas(self, tx_hash).await.map_err(Into::into)?)
+        Self::trace_transaction_opcode_gas(self, tx_hash).await.map_err(Into::into)
     }
 
     /// Handler for `trace_blockOpcodeGas`
     async fn trace_block_opcode_gas(&self, block_id: BlockId) -> RpcResult<Option<BlockOpcodeGas>> {
         let _permit = self.acquire_trace_permit().await;
-        Ok(Self::trace_block_opcode_gas(self, block_id).await.map_err(Into::into)?)
+        Self::trace_block_opcode_gas(self, block_id).await.map_err(Into::into)
     }
 }
 
@@ -876,16 +915,18 @@ pub struct BlockStorageAccess {
 mod tests {
     use super::*;
     use crate::EthApiBuilder;
-    use alloy_consensus::Header;
+    use alloy_consensus::{Header, TxLegacy};
     use alloy_genesis::Genesis;
-    use alloy_primitives::bytes;
+    use alloy_primitives::{bytes, Signature, TxKind};
     use alloy_rpc_types_eth::TransactionRequest;
+    use reth_chain_state::CanonStateNotification;
     use reth_chainspec::ChainSpecBuilder;
     use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::{Block, BlockBody};
+    use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
+    use reth_execution_types::{Chain, ExecutionOutcome};
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::Block as _;
+    use reth_primitives_traits::{Block as _, RecoveredBlock, SignerRecoverable};
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
@@ -893,6 +934,7 @@ mod tests {
         },
         BlockWriter, StageCheckpointWriter,
     };
+    use reth_rpc_eth_types::cache::cache_new_blocks_task;
     use reth_transaction_pool::test_utils::testing_pool;
 
     #[tokio::test]
@@ -916,12 +958,16 @@ mod tests {
         let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
         let calls = vec![(TransactionRequest::default().to(target), HashSet::default())];
 
-        let omitted = api.trace_call_many(calls.clone(), None).await.unwrap();
-        let latest = api.trace_call_many(calls.clone(), Some(BlockId::latest())).await.unwrap();
+        let omitted = api.trace_call_many(calls.clone(), None, Default::default()).await.unwrap();
+        let latest = api
+            .trace_call_many(calls.clone(), Some(BlockId::latest()), Default::default())
+            .await
+            .unwrap();
         let request = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "trace_callMany", "params": [calls.clone()],
         });
-        let pending = api.trace_call_many(calls, Some(BlockId::pending())).await.unwrap();
+        let pending =
+            api.trace_call_many(calls, Some(BlockId::pending()), Default::default()).await.unwrap();
         assert_eq!(omitted, latest);
         assert_ne!(omitted, pending);
         assert_eq!(U256::from_be_slice(&omitted[0].output), U256::ONE);
@@ -929,8 +975,293 @@ mod tests {
 
         let module = api.into_rpc();
         let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
-        let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["result"], serde_json::to_value(latest).unwrap());
+    }
+
+    #[tokio::test]
+    async fn trace_call_many_applies_overrides() {
+        let provider = MockEthProvider::default();
+        let number = Address::with_last_byte(0x42);
+        // Return NUMBER as a 32-byte word.
+        provider.add_account(
+            number,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("4360005260206000f3")),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let module =
+            TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default()).into_rpc();
+        let outputs = async |params: serde_json::Value| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "trace_callMany", "params": params,
+            });
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            response["result"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{response}"))
+                .iter()
+                .map(|result| {
+                    U256::from_be_slice(
+                        &result["output"].as_str().unwrap().parse::<Bytes>().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Increments slot 0 and returns it. The state override applies once, before the first
+        // call, so the second call sees the first call's write.
+        let counter = Address::with_last_byte(0x43);
+        let call = serde_json::json!([{ "to": counter }, []]);
+        let state = serde_json::json!({
+            counter.to_string(): {
+                "code": "0x6000546001018060005560005260206000f3",
+                "stateDiff": { B256::ZERO.to_string(): B256::with_last_byte(41).to_string() },
+            },
+        });
+        assert_eq!(
+            outputs(serde_json::json!([[call.clone(), call], "latest", state])).await,
+            [U256::from(42), U256::from(43)]
+        );
+
+        // The block override applies to every call.
+        let call = serde_json::json!([{ "to": number }, []]);
+        assert_eq!(
+            outputs(
+                serde_json::json!([[call.clone(), call], "latest", null, { "number": "0x1234" }])
+            )
+            .await,
+            [U256::from(0x1234); 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_call_many_created_account_ignores_seeded_storage() {
+        let provider = MockEthProvider::default();
+        let sender = Address::with_last_byte(0x11);
+        provider.add_account(sender, ExtendedAccount::new(0, U256::from(10u128.pow(18))));
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
+
+        // The first call creates a contract that returns slot 0, at an address whose slot 0 the
+        // state override seeds; the created account's storage starts empty for the second call.
+        let created = sender.create(0);
+        let create = TransactionRequest::default()
+            .from(sender)
+            .input(bytes!("6a60005460005260206000f3600052600b6015f3").into());
+        let read = TransactionRequest::default().from(sender).to(created);
+        let state = StateOverride::from_iter([(
+            created,
+            alloy_rpc_types_eth::state::AccountOverride {
+                state_diff: Some(std::iter::once((B256::ZERO, B256::with_last_byte(42))).collect()),
+                ..Default::default()
+            },
+        )]);
+        let results = api
+            .trace_call_many(
+                vec![(create, HashSet::default()), (read, HashSet::default())],
+                None,
+                EvmOverrides::state(Some(state)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(U256::from_be_slice(&results[1].output), U256::ZERO);
+    }
+
+    #[tokio::test]
+    async fn vm_trace_halts_past_byte_limit() {
+        let provider = MockEthProvider::default();
+        let target = Address::with_last_byte(0x42);
+        // JUMPDEST PUSH1 0 JUMP: loops until out of gas, recording steps but no memory.
+        provider.add_account(
+            target,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5b600056")),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let call = TransactionRequest::default().to(target).gas_limit(1_000_000);
+
+        for max_trace_bytes in [None, Some(1 << 16)] {
+            let eth_api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .max_trace_bytes(max_trace_bytes)
+            .build();
+            let api = TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default());
+            let result = api.trace_call(TraceCallRequest::new(call.clone()).with_vm_trace()).await;
+            match max_trace_bytes {
+                None => assert!(result.unwrap().vm_trace.unwrap().ops.len() > 100_000),
+                Some(_) => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "fatal error: trace recorded byte limit exceeded"
+                ),
+            }
+        }
+    }
+
+    /// The smallest power of two of trace bytes for which `trace` succeeds.
+    async fn smallest_passing_limit<T, E>(trace: impl AsyncFn(usize) -> Result<T, E>) -> usize {
+        let mut limit = 1 << 12;
+        while trace(limit).await.is_err() {
+            limit *= 2;
+            assert!(limit < 1 << 32, "no limit fits");
+        }
+        limit
+    }
+
+    #[tokio::test]
+    async fn trace_call_many_shares_byte_limit() {
+        let provider = MockEthProvider::default();
+        let target = Address::with_last_byte(0x42);
+        // JUMPDEST PUSH1 0 JUMP: loops until out of gas, recording steps but no memory.
+        provider.add_account(
+            target,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5b600056")),
+        );
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        let call = TransactionRequest::default().to(target).gas_limit(100_000);
+        let vm_trace = HashSet::from_iter([TraceType::VmTrace]);
+        let api = |max_trace_bytes: usize| {
+            let eth_api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .max_trace_bytes(Some(max_trace_bytes))
+            .build();
+            TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default())
+        };
+
+        // One call fits within the limit, but more than half of it.
+        let limit = smallest_passing_limit(async |limit| {
+            api(limit)
+                .trace_call_many(vec![(call.clone(), vm_trace.clone())], None, Default::default())
+                .await
+        })
+        .await;
+        api(limit / 2)
+            .trace_call_many(vec![(call.clone(), vm_trace.clone())], None, Default::default())
+            .await
+            .unwrap_err();
+
+        // Two such calls in one request do not fit.
+        let err = api(limit)
+            .trace_call_many(vec![(call.clone(), vm_trace.clone()); 2], None, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "fatal error: trace recorded byte limit exceeded");
+    }
+
+    #[tokio::test]
+    async fn replay_block_shares_byte_limit() {
+        let provider = MockEthProvider::default();
+        let target = Address::with_last_byte(0x42);
+        // JUMPDEST PUSH1 0 JUMP: loops until out of gas, recording steps but no memory.
+        provider.add_account(
+            target,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5b600056")),
+        );
+        let mut transactions = Vec::new();
+        for nonce in 0..2 {
+            let tx = TransactionSigned::new_unhashed(
+                TxLegacy {
+                    nonce,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(target),
+                    ..Default::default()
+                }
+                .into(),
+                Signature::test_signature(),
+            );
+            provider.add_account(
+                tx.recover_signer().unwrap(),
+                ExtendedAccount::new(nonce, U256::from(1_000_000)),
+            );
+            transactions.push(tx);
+        }
+        let parent = Header { gas_limit: 30_000_000, ..Default::default() };
+        let parent_hash = parent.hash_slow();
+        provider.add_header(parent_hash, parent);
+        let block = Block {
+            header: Header { parent_hash, number: 1, gas_limit: 30_000_000, ..Default::default() },
+            body: BlockBody { transactions, ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        let tx_hashes = block.body.transactions.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
+        let senders =
+            block.body.transactions.iter().map(|tx| tx.recover_signer().unwrap()).collect();
+        provider.add_block(block_hash, block.clone());
+        let recovered = RecoveredBlock::new_unhashed(block, senders);
+        let vm_trace = HashSet::from_iter([TraceType::VmTrace]);
+        let api = async |max_trace_bytes: usize| {
+            let eth_api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .max_trace_bytes(Some(max_trace_bytes))
+            .build();
+            // Seed the RPC cache: MockEthProvider does not implement recovered_block.
+            cache_new_blocks_task(
+                eth_api.cache().clone(),
+                futures::stream::iter([CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new(
+                        [recovered.clone()],
+                        ExecutionOutcome {
+                            receipts: vec![vec![]],
+                            first_block: 1,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )),
+                }]),
+            )
+            .await;
+            TraceApi::new(eth_api, BlockingTaskGuard::new(1), EthConfig::default())
+        };
+
+        // Each transaction fits within the limit, but more than half of it.
+        let limit = smallest_passing_limit(async |limit| {
+            api(limit).await.replay_transaction(tx_hashes[0], vm_trace.clone()).await
+        })
+        .await;
+
+        // Both in one block replay do not fit: the second runs out.
+        let err = api(limit)
+            .await
+            .replay_block_transactions(block_hash.into(), vm_trace.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "internal EVM error occurred when executing transaction {}: fatal error: trace \
+                 recorded byte limit exceeded",
+                tx_hashes[1]
+            )
+        );
     }
 
     #[tokio::test]
@@ -964,7 +1295,7 @@ mod tests {
             "jsonrpc": "2.0", "id": 1, "method": "trace_filter", "params": [{"toBlock": "0x1"}],
         });
         let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
-        let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(
             response["error"],
             serde_json::json!({
@@ -976,19 +1307,6 @@ mod tests {
 
     #[tokio::test]
     async fn trace_get_selects_tree_paths() {
-        use crate::EthApiBuilder;
-        use alloy_consensus::{Header, TxLegacy};
-        use alloy_primitives::{Signature, TxKind};
-        use reth_chain_state::CanonStateNotification;
-        use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
-        use reth_evm_ethereum::EthEvmConfig;
-        use reth_execution_types::{Chain, ExecutionOutcome};
-        use reth_network_api::noop::NoopNetwork;
-        use reth_primitives_traits::{RecoveredBlock, SignerRecoverable};
-        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-        use reth_rpc_eth_types::cache::cache_new_blocks_task;
-        use reth_transaction_pool::test_utils::testing_pool;
-
         let provider = MockEthProvider::default();
         // The root calls 0x43 (which calls 0x44), then calls 0x45.
         for (address, code) in [
@@ -1064,9 +1382,33 @@ mod tests {
                 "jsonrpc": "2.0", "id": 1, "method": "trace_get", "params": [hash, indices],
             });
             let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
-            let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             assert!(response.get("error").is_none(), "{response}");
             assert_eq!(response["result"], serde_json::to_value(expected).unwrap());
+        }
+        for (indices, message) in [
+            (
+                serde_json::json!([0]),
+                "invalid type: integer `0`, expected a string at line 1 column 2",
+            ),
+            (
+                serde_json::json!(["0x0", 0]),
+                "invalid type: integer `0`, expected a string at line 1 column 8",
+            ),
+            (
+                serde_json::json!(["0"]),
+                "invalid value: string \"0\", expected a hex quantity at line 1 column 5",
+            ),
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "trace_get", "params": [hash, indices],
+            });
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                response["error"],
+                serde_json::json!({ "code": -32602, "message": message })
+            );
         }
         assert!(api.trace_get(B256::ZERO, vec![]).await.unwrap().is_none());
         assert!(api.trace_get(B256::ZERO, vec![0, 0]).await.unwrap().is_none());
@@ -1075,12 +1417,6 @@ mod tests {
 
     #[tokio::test]
     async fn replay_missing_transaction_returns_null() {
-        use crate::EthApiBuilder;
-        use reth_evm_ethereum::EthEvmConfig;
-        use reth_network_api::noop::NoopNetwork;
-        use reth_provider::test_utils::MockEthProvider;
-        use reth_transaction_pool::test_utils::testing_pool;
-
         let provider = MockEthProvider::default();
         let eth_api = EthApiBuilder::new(
             provider.clone(),
@@ -1099,26 +1435,13 @@ mod tests {
                 "params": [B256::with_last_byte(1), types],
             });
             let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
-            let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             assert_eq!(response, serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}));
         }
     }
 
     #[tokio::test]
     async fn replay_transaction_includes_transaction_hash() {
-        use crate::EthApiBuilder;
-        use alloy_consensus::{Header, TxLegacy};
-        use alloy_primitives::{Signature, TxKind};
-        use reth_chain_state::CanonStateNotification;
-        use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
-        use reth_evm_ethereum::EthEvmConfig;
-        use reth_execution_types::{Chain, ExecutionOutcome};
-        use reth_network_api::noop::NoopNetwork;
-        use reth_primitives_traits::{RecoveredBlock, SignerRecoverable};
-        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-        use reth_rpc_eth_types::cache::cache_new_blocks_task;
-        use reth_transaction_pool::test_utils::testing_pool;
-
         let provider = MockEthProvider::default();
         let tx = TransactionSigned::new_unhashed(
             TxLegacy {
@@ -1175,7 +1498,7 @@ mod tests {
                 "params": [hash, types],
             });
             let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
-            let response: serde_json::Value = serde_json::from_str(response.get()).unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             assert!(response.get("error").is_none(), "{response}");
             assert_eq!(response["result"]["transactionHash"], serde_json::json!(hash));
 
@@ -1203,8 +1526,10 @@ mod tests {
             },
             body: BlockBody::default(),
         };
+        let block = block.seal_slow();
+        let block_hash = block.hash();
         let provider_rw = factory.provider_rw().unwrap();
-        provider_rw.insert_block(&block.seal_slow().try_recover().unwrap()).unwrap();
+        provider_rw.insert_block(&block.try_recover().unwrap()).unwrap();
         provider_rw.update_pipeline_stages(1, false).unwrap();
         provider_rw.commit().unwrap();
 
@@ -1228,6 +1553,31 @@ mod tests {
                 TraceFilter { from_block: Some(0), to_block: Some(to_block), ..Default::default() };
             assert_eq!(trace_order(&api.trace_filter(filter).await.unwrap()), expected);
         }
+        for (hash, expected) in [(genesis_hash, vec![]), (block_hash, vec![(1, None, true)])] {
+            let filter = TraceFilter::default().block_hash(hash);
+            assert_eq!(trace_order(&api.trace_filter(filter).await.unwrap()), expected);
+        }
+
+        let unknown_hash = B256::repeat_byte(0x22);
+        let err =
+            api.trace_filter(TraceFilter::default().block_hash(unknown_hash)).await.unwrap_err();
+        assert!(
+            matches!(err, EthApiError::HeaderNotFound(id) if id == unknown_hash.into()),
+            "{err:?}"
+        );
+
+        let err = api
+            .trace_filter(TraceFilter::default().block_hash(block_hash).from_block(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                EthApiError::InvalidParams(msg)
+                    if msg == "cannot specify both blockHash and fromBlock/toBlock, choose one or the other"
+            ),
+            "{err:?}"
+        );
     }
 
     fn localized_transaction_trace(
@@ -1279,19 +1629,6 @@ mod tests {
 
     #[tokio::test]
     async fn replay_block_vmtrace_includes_root_and_callcode_bytecode() {
-        use crate::EthApiBuilder;
-        use alloy_consensus::{Header, TxLegacy};
-        use alloy_primitives::{Signature, TxKind};
-        use reth_chain_state::CanonStateNotification;
-        use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
-        use reth_evm_ethereum::EthEvmConfig;
-        use reth_execution_types::{Chain, ExecutionOutcome};
-        use reth_network_api::noop::NoopNetwork;
-        use reth_primitives_traits::{RecoveredBlock, SignerRecoverable};
-        use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-        use reth_rpc_eth_types::cache::cache_new_blocks_task;
-        use reth_transaction_pool::test_utils::testing_pool;
-
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
         let child = Address::with_last_byte(0x43);

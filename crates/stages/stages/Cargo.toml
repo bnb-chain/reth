@@ -36,9 +36,9 @@ reth-prune.workspace = true
 reth-prune-types.workspace = true
 reth-storage-api.workspace = true
 reth-storage-errors.workspace = true
-reth-revm.workspace = true
 reth-stages-api.workspace = true
 reth-static-file-types.workspace = true
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-tasks.workspace = true
 reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }
@@ -46,9 +46,11 @@ reth-trie-common.workspace = true
 
 # triedb
 
+reth-storage-overlay = { workspace = true, optional = true }
 reth-testing-utils = { workspace = true, optional = true }
 
 alloy-eip7928.workspace = true
+alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-consensus.workspace = true
@@ -64,7 +66,6 @@ tracing.workspace = true
 # misc
 thiserror.workspace = true
 itertools.workspace = true
-rayon.workspace = true
 page_size.workspace = true
 num-traits.workspace = true
 tempfile = { workspace = true, optional = true }
@@ -77,19 +78,19 @@ reth-chainspec.workspace = true
 reth-db = { workspace = true, features = ["test-utils", "mdbx"] }
 reth-ethereum-primitives = { workspace = true, features = ["test-utils"] }
 reth-ethereum-consensus.workspace = true
-reth-evm-ethereum.workspace = true
+reth-evm-ethereum = { workspace = true, features = ["std"] }
 reth-consensus = { workspace = true, features = ["test-utils"] }
 reth-network-p2p = { workspace = true, features = ["test-utils"] }
 reth-downloaders = { workspace = true, features = ["file-client"] }
 reth-static-file.workspace = true
 reth-stages-api = { workspace = true, features = ["test-utils"] }
 reth-storage-api.workspace = true
+reth-storage-overlay.workspace = true
 reth-testing-utils.workspace = true
 reth-trie = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-network-peers.workspace = true
 
-alloy-genesis.workspace = true
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
@@ -114,6 +115,24 @@ asm-keccak = [
     "reth-provider/asm-keccak",
     "reth-trie-common/asm-keccak",
     "reth-trie-db/asm-keccak",
+    "reth-evm/asm-keccak",
+    "reth-evm-ethereum/asm-keccak",
+]
+fuzz = [
+    "reth-trie-common/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-trie/fuzz",
+    "reth-tasks/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-etl/fuzz",
+    "reth-evm/fuzz",
+    "reth-provider/fuzz",
+    "reth-db/fuzz",
+    "reth-downloaders/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-libmdbx/fuzz",
+    "reth-static-file/fuzz",
+    "reth-prune/fuzz",
 ]
 test-utils = [
     "reth-network-p2p/test-utils",
@@ -127,15 +146,16 @@ test-utils = [
     "reth-evm/test-utils",
     "reth-downloaders/test-utils",
     "reth-primitives-traits/test-utils",
-    "reth-revm/test-utils",
     "reth-codecs/test-utils",
     "reth-db-api/test-utils",
     "reth-trie-db/test-utils",
     "reth-trie/test-utils",
     "reth-prune-types/test-utils",
     "dep:reth-ethereum-primitives",
+    "dep:reth-storage-overlay",
     "reth-ethereum-primitives?/test-utils",
     "reth-evm-ethereum/test-utils",
     "reth-trie-common/test-utils",
     "reth-tasks/test-utils",
+    "reth-concurrency/test-utils",
 ]

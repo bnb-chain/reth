@@ -21,7 +21,7 @@ use reth_transaction_pool::{
 impl<N, Rpc> EthTransactions for EthApi<N, Rpc>
 where
     N: RpcNodeCore,
-    reth_evm::BlockEnvFor<N::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_evm::EvmEnvFor<N::Evm>: reth_rpc_eth_types::BlockOverridesExt,
     EthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = EthApiError>,
 {
@@ -146,7 +146,7 @@ mod tests {
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
     };
-    use reth_rpc_eth_api::node::RpcNodeCoreAdapter;
+    use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter};
     use reth_transaction_pool::{
         test_utils::{testing_pool, TestPool, TransactionGenerator},
         PoolPooledTx, TransactionOrigin, TransactionPool,
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(eth_api.pool().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_transaction_preserves_provided_gas_limit() {
         let signers = DevSigner::random_signers(1);
         let address = signers[0].accounts()[0];
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(pooled.transaction.gas_limit(), provided_gas_limit);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_transaction_fills_missing_fee_fields() {
         let signers = DevSigner::random_signers(1);
         let address = signers[0].accounts()[0];
@@ -482,7 +482,7 @@ mod tests {
         assert!(pooled.transaction.max_fee_per_gas() > 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_transaction_rejects_mismatched_chain_id() {
         let signers = DevSigner::random_signers(1);
         let address = signers[0].accounts()[0];
@@ -514,7 +514,7 @@ mod tests {
         assert!(eth_api.pool().is_empty(), "no transaction should have been submitted");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_transaction_accepts_matching_chain_id() {
         let signers = DevSigner::random_signers(1);
         let address = signers[0].accounts()[0];
@@ -542,7 +542,106 @@ mod tests {
         assert_eq!(pooled.transaction.chain_id(), Some(1));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
+    async fn send_transaction_assigns_distinct_nonces_to_concurrent_requests() {
+        let signers = DevSigner::random_signers(1);
+        let address = signers[0].accounts()[0];
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64)),
+        )]);
+        let eth_api = mock_eth_api(accounts);
+        eth_api.signers().write().extend(signers);
+
+        let tx_req = TransactionRequest {
+            from: Some(address),
+            to: Some(address.into()),
+            gas: Some(21_000),
+            gas_price: Some(1_000_000_000),
+            ..Default::default()
+        };
+
+        let hashes = futures::future::try_join_all(
+            (0..5).map(|_| eth_api.send_transaction_request(tx_req.clone())),
+        )
+        .await
+        .expect("concurrent requests should each get their own nonce");
+        let mut nonces = hashes
+            .iter()
+            .map(|hash| {
+                eth_api.pool().get(hash).expect("transaction should be in the pool").nonce()
+            })
+            .collect::<Vec<_>>();
+        nonces.sort_unstable();
+        assert_eq!(nonces, [0, 1, 2, 3, 4]);
+    }
+
+    /// `eth_sendTransaction` waits for a blocking IO permit to estimate gas, like
+    /// `eth_estimateGas`, but holds none while queued on the signer's nonce lock.
+    #[reth_concurrency::test]
+    async fn send_transaction_takes_blocking_io_permit() {
+        let signers = DevSigner::random_signers(1);
+        let address = signers[0].accounts()[0];
+        let nonce_lock = signers[0].nonce_lock().unwrap();
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64)),
+        )]);
+        let eth_api = mock_eth_api_builder(accounts).max_blocking_io_requests(1).build();
+        eth_api.signers().write().extend(signers);
+
+        // No gas limit, so the request runs a gas estimate.
+        let tx_req = TransactionRequest {
+            from: Some(address),
+            to: Some(address.into()),
+            value: Some(U256::ONE),
+            ..Default::default()
+        };
+
+        // Supply the nonce and fee so the first suspension is the permit. Once admitted,
+        // the estimate fails because the value exceeds the balance.
+        let unaffordable = TransactionRequest {
+            nonce: Some(0),
+            gas_price: Some(1_000_000_000),
+            value: Some(U256::MAX),
+            ..tx_req.clone()
+        };
+        let permit = eth_api.acquire_owned_blocking_io().await.unwrap();
+        let mut rejected = std::pin::pin!(reth_rpc_eth_api::EthApiServer::send_transaction(
+            &eth_api,
+            unaffordable
+        ));
+        assert!(futures::poll!(&mut rejected).is_pending());
+
+        drop(permit);
+        // The semaphore assigns the released permit to its waiter before waking it.
+        assert_eq!(eth_api.blocking_io_task_guard().available_permits(), 0);
+        let err = rejected.await.unwrap_err();
+        assert_eq!(
+            err.message(),
+            format!(
+                "insufficient funds for gas * price + value: have 10000000000000000000 want {}",
+                U256::MAX
+            )
+        );
+
+        let hash = reth_rpc_eth_api::EthApiServer::send_transaction(&eth_api, tx_req.clone())
+            .await
+            .unwrap();
+        let pooled = eth_api.pool().get(&hash).expect("transaction should be in the pool");
+        assert_eq!(pooled.transaction.gas_limit(), 21_000);
+
+        let nonce_guard = nonce_lock.lock().await;
+        let mut queued =
+            std::pin::pin!(reth_rpc_eth_api::EthApiServer::send_transaction(&eth_api, tx_req));
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert_eq!(eth_api.blocking_io_task_guard().available_permits(), 1);
+
+        drop(nonce_guard);
+        queued.await.unwrap();
+    }
+
+    #[reth_concurrency::test]
     async fn test_fill_transaction_fills_chain_id() {
         let address = Address::random();
         let accounts = AddressMap::from_iter([(
@@ -566,7 +665,7 @@ mod tests {
         assert!(filled.tx.chain_id().is_some());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fill_transaction_fills_nonce() {
         let address = Address::random();
         let nonce = 42u64;
@@ -622,7 +721,7 @@ mod tests {
         assert_eq!(filled.tx.gas_limit(), provided_gas_limit);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fill_transaction_fills_all_missing_fields() {
         let address = Address::random();
 
@@ -644,7 +743,7 @@ mod tests {
         assert!(filled.tx.is_eip1559());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fill_transaction_eip4844_blob_fee() {
         let address = Address::random();
         let accounts = AddressMap::from_iter([(
@@ -676,7 +775,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fill_transaction_eip4844_preserves_blob_fee() {
         let address = Address::random();
         let accounts = AddressMap::from_iter([(
@@ -709,7 +808,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fill_transaction_non_blob_tx_no_blob_fee() {
         let address = Address::random();
         let accounts = AddressMap::from_iter([(

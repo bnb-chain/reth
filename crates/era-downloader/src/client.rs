@@ -17,6 +17,9 @@ use tokio::{
 /// Downloaded index page filename
 const INDEX_HTML_FILE: &str = "index.html";
 
+/// Write buffer for archive downloads, batching small HTTP chunks into fewer file writes.
+const DOWNLOAD_WRITE_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Accesses the network over HTTP.
 pub trait HttpClient {
     /// Makes an HTTP GET request to `url`. Returns a stream of response body bytes.
@@ -96,15 +99,17 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
             let mut actual_checksum: eyre::Result<_>;
             loop {
                 actual_checksum = async {
-                    let mut file = File::create(&tmp_path).await?;
+                    let file = File::create(&tmp_path).await?;
+                    let mut writer = io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_SIZE, file);
                     let mut stream = client.get(url.clone()).await?;
                     let mut hasher = Sha256::new();
 
                     while let Some(item) = stream.next().await.transpose()? {
-                        io::copy(&mut item.as_ref(), &mut file).await?;
+                        writer.write_all(&item).await?;
                         hasher.update(item);
                     }
 
+                    writer.flush().await?;
                     Ok(hasher.finalize().to_vec())
                 }
                 .await;
@@ -397,10 +402,12 @@ struct FileList {
 /// `extensions` are tried in order; pass them longest-first so `.ere` never matches inside `.erae`.
 fn extract_era_filename<'a>(line: &'a str, extensions: &[&str]) -> Option<&'a str> {
     for ext in extensions {
+        // The separator can be multibyte, so the name starts after its full UTF-8 width.
         if let Some(j) = line.find(ext) &&
-            let Some(i) = line[..j].rfind(|c: char| !c.is_alphanumeric() && c != '-')
+            let Some((i, sep)) =
+                line[..j].char_indices().rfind(|&(_, c)| !c.is_alphanumeric() && c != '-')
         {
-            return Some(&line[i + 1..j + ext.len()]);
+            return Some(&line[i + sep.len_utf8()..j + ext.len()]);
         }
     }
     None
@@ -473,6 +480,10 @@ mod tests {
         Some("mainnet-00600-a81ae85f.era1"); "era1 anchor"
     )]
     #[test_case("<a href=\"checksums.txt\">", &[".erae", ".ere"], None; "no era file on line")]
+    #[test_case(
+        "<a href=\"\u{2026}mainnet-00000-a81ae85f.era1\">", &[".era1"],
+        Some("mainnet-00000-a81ae85f.era1"); "multibyte separator before name"
+    )]
     fn test_extract_era_filename(line: &str, exts: &[&str], expected: Option<&str>) {
         assert_eq!(extract_era_filename(line, exts), expected);
     }

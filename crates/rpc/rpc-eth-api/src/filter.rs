@@ -7,16 +7,22 @@ use reth_rpc_eth_types::LogFilter;
 use std::future::Future;
 
 /// Rpc Interface for poll-based ethereum filter API.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "eth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait EthFilterApi<T: RpcObject, L: RpcObject> {
     /// Creates a new filter and returns its id.
+    ///
+    /// Retains the requested topic-position count so subsequent polls only match logs with at
+    /// least that many topics, including positions specified as wildcards.
     #[method(name = "newFilter")]
-    async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId>;
+    async fn new_filter(&self, filter: LogFilter) -> RpcResult<FilterId>;
 
     /// Creates a new block filter and returns its id.
     #[method(name = "newBlockFilter")]
     async fn new_block_filter(&self) -> RpcResult<FilterId>;
+
+    /// Creates a filter for future finalized header hashes and returns its id.
+    #[method(name = "newFinalizedHeaderFilter")]
+    async fn new_finalized_header_filter(&self) -> RpcResult<FilterId>;
 
     /// Creates a pending transaction filter and returns its id.
     #[method(name = "newPendingTransactionFilter")]
@@ -53,6 +59,11 @@ pub struct QueryLimits {
     pub max_blocks_per_filter: Option<u64>,
     /// Maximum number of logs that can be returned in a response
     pub max_logs_per_response: Option<usize>,
+    /// Maximum JSON size in bytes of the logs a multi-block query collects, estimated from a lower
+    /// bound on each log's encoding.
+    ///
+    /// Like `max_logs_per_response`, this does not apply to single-block queries.
+    pub max_response_size: Option<usize>,
 }
 
 impl QueryLimits {

@@ -2,7 +2,7 @@
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{keccak256, B256, U256};
-use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
+use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock, InMemoryState};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_primitives_traits::{Account, AlloyBlockHeader};
 use reth_provider::test_utils::create_test_provider_factory;
@@ -65,9 +65,10 @@ fn main() {
             }
             let mut samples = Vec::new();
             for _ in 0..REPETITIONS {
-                let manager = OverlayManager::default();
+                let (state, mut writer) = InMemoryState::new();
+                let manager = OverlayManager::new(state);
                 for block in &blocks {
-                    manager.insert_block(block.clone());
+                    writer.insert_executed(block.clone());
                 }
                 let held = (cached_blocks > 0).then(|| {
                     manager

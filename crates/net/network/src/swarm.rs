@@ -1,4 +1,5 @@
 use crate::{
+    budget::DEFAULT_BUDGET_PRIORITIZED_EVENTS,
     listener::{ConnectionListener, ListenerEvent},
     message::PeerMessage,
     peers::{InboundConnectionError, PeersManager},
@@ -19,6 +20,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Instant,
 };
 use tracing::trace;
 
@@ -55,6 +57,8 @@ pub(crate) struct Swarm<N: NetworkPrimitives = EthNetworkPrimitives> {
     sessions: SessionManager<N>,
     /// Tracks the entire state of the network and handles events received from the sessions.
     state: NetworkState<N>,
+    /// Number of session events handled since the listener was last polled.
+    session_events_in_row: u32,
 }
 
 // === impl Swarm ===
@@ -66,7 +70,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
         sessions: SessionManager<N>,
         state: NetworkState<N>,
     ) -> Self {
-        Self { incoming, sessions, state }
+        Self { incoming, sessions, state, session_events_in_row: 0 }
     }
 
     /// Adds a protocol handler to the `RLPx` sub-protocol list.
@@ -144,6 +148,7 @@ impl<N: NetworkPrimitives> Swarm<N> {
                 self.state.on_session_activated(SessionActivation {
                     peer: peer_id,
                     capabilities: capabilities.clone(),
+                    version,
                     status: status.clone(),
                     request_tx: messages.clone(),
                     timeout,
@@ -253,12 +258,24 @@ impl<N: NetworkPrimitives> Swarm<N> {
                 self.sessions.disconnect(peer_id, reason);
             }
             StateAction::NewBlock { peer_id, block: msg } => {
-                let msg = PeerMessage::NewBlock(msg);
-                self.sessions.send_message(&peer_id, msg);
+                if !self.state.peer_knows_block(&peer_id, &msg.hash) {
+                    let hash = msg.hash;
+                    let number = msg.number();
+                    if self.sessions.send_message(&peer_id, PeerMessage::NewBlock(msg)) {
+                        self.state.on_block_admitted(&peer_id, hash, number);
+                    }
+                }
             }
-            StateAction::NewBlockHashes { peer_id, hashes } => {
-                let msg = PeerMessage::NewBlockHashes(hashes);
-                self.sessions.send_message(&peer_id, msg);
+            StateAction::NewBlockHashes { peer_id, mut hashes } => {
+                hashes.0.retain(|block| !self.state.peer_knows_block(&peer_id, &block.hash));
+                if !hashes.is_empty() &&
+                    self.sessions
+                        .send_message(&peer_id, PeerMessage::NewBlockHashes(hashes.clone()))
+                {
+                    for block in hashes.0 {
+                        self.state.on_block_admitted(&peer_id, block.hash, block.number);
+                    }
+                }
             }
             StateAction::PeerAdded(peer_id) => return Some(SwarmEvent::PeerAdded(peer_id)),
             StateAction::PeerRemoved(peer_id) => return Some(SwarmEvent::PeerRemoved(peer_id)),
@@ -309,6 +326,55 @@ impl<N: NetworkPrimitives> Swarm<N> {
     pub(crate) const fn on_network_state_change(&mut self, network_state: NetworkConnectionState) {
         self.peers_mut().on_network_state_change(network_state);
     }
+
+    /// Shares ordinary gossip's known-block cache, marking knowledge only after session admission.
+    /// Returns true when the peer already knows the announcement or the session accepted it.
+    /// This is not a transport acknowledgement and does not advance the peer's advertised head.
+    pub(crate) fn send_block_announcement_once_at(
+        &mut self,
+        peer_id: PeerId,
+        message: PeerMessage<N>,
+        admitted: Instant,
+    ) -> bool {
+        match message {
+            PeerMessage::NewBlock(block) => {
+                if self.state.peer_knows_block(&peer_id, &block.hash) {
+                    metrics::counter!("network.block_announcement_duplicates_total", "kind" => "new_block", "path" => "targeted").increment(1);
+                    return true
+                }
+                let hash = block.hash;
+                if !self.sessions.send_message_at(&peer_id, PeerMessage::NewBlock(block), admitted)
+                {
+                    return false
+                }
+                self.state.mark_peer_knows_block(peer_id, hash);
+                true
+            }
+            PeerMessage::NewBlockHashes(mut hashes) => {
+                let before = hashes.len();
+                hashes.0.retain(|block| !self.state.peer_knows_block(&peer_id, &block.hash));
+                let duplicates = before - hashes.len();
+                if duplicates > 0 {
+                    metrics::counter!("network.block_announcement_duplicates_total", "kind" => "new_block_hashes", "path" => "targeted").increment(duplicates as u64);
+                }
+                if hashes.is_empty() {
+                    return true
+                }
+                if !self.sessions.send_message_at(
+                    &peer_id,
+                    PeerMessage::NewBlockHashes(hashes.clone()),
+                    admitted,
+                ) {
+                    return false
+                }
+                for block in hashes.0 {
+                    self.state.mark_peer_knows_block(peer_id, block.hash);
+                }
+                true
+            }
+            _ => unreachable!("manager admission only accepts full blocks or block hashes"),
+        }
+    }
 }
 
 impl<N: NetworkPrimitives> Stream for Swarm<N> {
@@ -326,7 +392,9 @@ impl<N: NetworkPrimitives> Stream for Swarm<N> {
 
         // This loop advances the network's state prioritizing local work [NetworkState] over work
         // coming in from the network [SessionManager], [ConnectionListener]
-        // Existing connections are prioritized over new __incoming__ connections
+        // Existing connections are prioritized over new __incoming__ connections, but after
+        // `DEFAULT_BUDGET_PRIORITIZED_EVENTS` session events in a row the listener is polled first
+        // once
         loop {
             while let Poll::Ready(action) = this.state.poll(cx) {
                 if let Some(event) = this.on_state_action(action) {
@@ -334,11 +402,24 @@ impl<N: NetworkPrimitives> Stream for Swarm<N> {
                 }
             }
 
+            if this.session_events_in_row >= DEFAULT_BUDGET_PRIORITIZED_EVENTS {
+                this.session_events_in_row = 0;
+                if let Poll::Ready(event) = Pin::new(&mut this.incoming).poll(cx) {
+                    if let Some(event) = this.on_connection(event) {
+                        return Poll::Ready(Some(event))
+                    }
+                    continue
+                }
+            }
+
             // poll all sessions
-            match this.sessions.poll(cx, |peer_id| this.state.peers().has_inbound_capacity(peer_id))
+            match this
+                .sessions
+                .poll(cx, |peer_id| this.state.peers().inbound_session_rejection(peer_id))
             {
                 Poll::Pending => {}
                 Poll::Ready(event) => {
+                    this.session_events_in_row += 1;
                     if let Some(event) = this.on_session_event(event) {
                         return Poll::Ready(Some(event))
                     }
@@ -347,6 +428,7 @@ impl<N: NetworkPrimitives> Stream for Swarm<N> {
             }
 
             // poll listener for incoming connections
+            this.session_events_in_row = 0;
             match Pin::new(&mut this.incoming).poll(cx) {
                 Poll::Pending => {}
                 Poll::Ready(event) => {

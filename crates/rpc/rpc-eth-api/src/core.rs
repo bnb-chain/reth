@@ -1,15 +1,18 @@
 //! Implementation of the [`jsonrpsee`] generated [`EthApiServer`] trait. Handles RPC requests for
 //! the `eth_` namespace.
 use crate::{
-    helpers::{EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi},
-    RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    helpers::{
+        Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
+    },
+    simulate::parse_simulate_payload,
+    BoundedCallMany, BoundedRewardPercentiles, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
-use alloy_eips::{eip2930::AccessListResult, BlockId, BlockNumberOrTag};
+use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
 use alloy_json_rpc::RpcObject;
 use alloy_primitives::{Address, Bytes, B256, B64, U256, U64};
 use alloy_rpc_types_eth::{
-    simulate::{SimulatePayload, SimulatedBlock},
+    simulate::{RawSimulatePayload, SimulatedBlock},
     state::{EvmOverrides, StateOverride},
     BlockOverrides, Bundle, EIP1186AccountProofResponse, EthCallResponse, FeeHistory, Index,
     StateContext, SyncStatus, Work,
@@ -18,11 +21,8 @@ use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_primitives_traits::TxTy;
 use reth_rpc_convert::RpcTxReq;
-use reth_rpc_eth_types::{
-    EthApiError, EthCapabilities, FillTransaction, TransactionDataAndReceipt,
-};
+use reth_rpc_eth_types::{EthCapabilities, FillTransaction, TransactionDataAndReceipt};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
-use serde_json::Value;
 use std::collections::HashMap;
 use tracing::trace;
 
@@ -39,7 +39,7 @@ pub trait FullEthApiServer:
     > + FullEthApi
     + Clone
 where
-    reth_evm::BlockEnvFor<Self::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_evm::EvmEnvFor<Self::Evm>: reth_rpc_eth_types::BlockOverridesExt,
 {
 }
 
@@ -54,13 +54,12 @@ where
             TxTy<T::Primitives>,
         > + FullEthApi
         + Clone,
-    reth_evm::BlockEnvFor<T::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_evm::EvmEnvFor<T::Evm>: reth_rpc_eth_types::BlockOverridesExt,
 {
 }
 
 /// Eth rpc interface: <https://ethereum.github.io/execution-apis/api-documentation>
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "eth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait EthApi<
     TxReq: RpcObject,
     T: RpcObject,
@@ -98,7 +97,7 @@ pub trait EthApi<
     ///
     /// See the `eth_capabilities` execution API proposal:
     /// <https://github.com/ethereum/execution-apis/pull/755>.
-    #[method(name = "capabilities")]
+    #[method(name = "capabilities", blocking)]
     fn capabilities(&self) -> RpcResult<EthCapabilities>;
 
     /// Returns information about a block by hash.
@@ -285,7 +284,7 @@ pub trait EthApi<
     #[method(name = "simulateV1")]
     async fn simulate_v1(
         &self,
-        opts: SimulatePayload<TxReq>,
+        opts: RawSimulatePayload<TxReq>,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<SimulatedBlock<B>>>;
 
@@ -303,12 +302,15 @@ pub trait EthApi<
     #[method(name = "fillTransaction")]
     async fn fill_transaction(&self, request: TxReq) -> RpcResult<FillTransaction<RawTx>>;
 
-    /// Simulate arbitrary number of transactions at an arbitrary blockchain index, with the
-    /// optionality of state overrides
+    /// Simulate transactions at an arbitrary blockchain index, with the optionality of state
+    /// overrides.
+    ///
+    /// The request is bounded by [`CallManyBudget`](reth_rpc_eth_types::utils::CallManyBudget):
+    /// its calls share the RPC gas cap.
     #[method(name = "callMany")]
     async fn call_many(
         &self,
-        bundles: Vec<Bundle<TxReq>>,
+        bundles: BoundedCallMany<Vec<Bundle<TxReq>>>,
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>>;
@@ -377,12 +379,14 @@ pub trait EthApi<
     /// Returns transaction base fee per gas and effective priority fee per gas for the
     /// requested/supported block range. The returned Fee history for the returned block range
     /// can be a subsection of the requested range if not all blocks are available.
+    /// [`BoundedRewardPercentiles`] applies the RPC decoding cap before block-range handling,
+    /// including when `block_count` is zero.
     #[method(name = "feeHistory")]
     async fn fee_history(
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
+        reward_percentiles: Option<BoundedRewardPercentiles>,
     ) -> RpcResult<FeeHistory>;
 
     /// Returns whether the client is actively mining new blocks.
@@ -473,25 +477,27 @@ pub trait EthApi<
 
     /// Returns the EIP-7928 block access list for a block by hash.
     #[method(name = "getBlockAccessListByBlockHash")]
-    async fn block_access_list_by_block_hash(&self, hash: B256) -> RpcResult<Option<Value>>;
+    async fn block_access_list_by_block_hash(
+        &self,
+        hash: B256,
+    ) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list for a block by number.
     #[method(name = "getBlockAccessListByBlockNumber")]
     async fn block_access_list_by_block_number(
         &self,
         number: BlockNumberOrTag,
-    ) -> RpcResult<Option<Value>>;
+    ) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list for a given block id.
     #[method(name = "getBlockAccessList")]
-    async fn block_access_list(&self, block_id: BlockId) -> RpcResult<Option<Value>>;
+    async fn block_access_list(&self, block_id: BlockId) -> RpcResult<Option<BlockAccessList>>;
 
     /// Returns the EIP-7928 block access list bytes for a block by number.
     #[method(name = "getBlockAccessListRaw")]
     async fn block_access_list_raw(&self, block: BlockId) -> RpcResult<Option<Bytes>>;
 }
 
-#[async_trait::async_trait]
 impl<T>
     EthApiServer<
         RpcTxReq<T::NetworkTypes>,
@@ -503,7 +509,7 @@ impl<T>
     > for T
 where
     T: FullEthApi,
-    reth_evm::BlockEnvFor<T::Evm>: reth_rpc_eth_types::BlockOverridesExt,
+    reth_evm::EvmEnvFor<T::Evm>: reth_rpc_eth_types::BlockOverridesExt,
     jsonrpsee_types::error::ErrorObject<'static>: From<T::Error>,
 {
     /// Handler for: `eth_protocolVersion`
@@ -842,11 +848,15 @@ where
     /// Handler for: `eth_simulateV1`
     async fn simulate_v1(
         &self,
-        payload: SimulatePayload<RpcTxReq<T::NetworkTypes>>,
+        payload: RawSimulatePayload<RpcTxReq<T::NetworkTypes>>,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<SimulatedBlock<RpcBlock<T::NetworkTypes>>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_simulateV1");
+        // Decoding allocates a request per simulated call, so it runs under the same permit as
+        // the simulation.
         let _permit = self.tracing_task_guard().clone().acquire_owned().await;
+        let max_blocks = usize::try_from(Call::max_simulate_blocks(self)).unwrap_or(usize::MAX);
+        let payload = parse_simulate_payload(payload, max_blocks)?;
         Ok(EthCall::simulate_v1(self, payload, block_number).await?)
     }
 
@@ -880,12 +890,12 @@ where
     /// Handler for: `eth_callMany`
     async fn call_many(
         &self,
-        bundles: Vec<Bundle<RpcTxReq<T::NetworkTypes>>>,
+        bundles: BoundedCallMany<Vec<Bundle<RpcTxReq<T::NetworkTypes>>>>,
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>> {
         trace!(target: "rpc::eth", ?bundles, ?state_context, ?state_override, "Serving eth_callMany");
-        Ok(EthCall::call_many(self, bundles, state_context, state_override).await?)
+        Ok(EthCall::call_many(self, bundles.0, state_context, state_override).await?)
     }
 
     /// Handler for: `eth_createAccessList`
@@ -964,8 +974,9 @@ where
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
+        reward_percentiles: Option<BoundedRewardPercentiles>,
     ) -> RpcResult<FeeHistory> {
+        let reward_percentiles = reward_percentiles.map(|percentiles| percentiles.0);
         trace!(target: "rpc::eth", ?block_count, ?newest_block, ?reward_percentiles, "Serving eth_feeHistory");
         Ok(EthFees::fee_history(self, block_count.to(), newest_block, reward_percentiles).await?)
     }
@@ -1072,39 +1083,30 @@ where
     }
 
     /// Handler for: `eth_getBlockAccessListByBlockHash`
-    async fn block_access_list_by_block_hash(&self, block_hash: B256) -> RpcResult<Option<Value>> {
+    async fn block_access_list_by_block_hash(
+        &self,
+        block_hash: B256,
+    ) -> RpcResult<Option<BlockAccessList>> {
         trace!(target: "rpc::eth", ?block_hash, "Serving eth_getBlockAccessListByBlockHash");
 
-        let bal = self.get_block_access_list(block_hash.into()).await?;
-        let json = serde_json::to_value(&bal)
-            .map_err(|e| EthApiError::Internal(reth_errors::RethError::msg(e.to_string())))?;
-
-        Ok(Some(json))
+        Ok(self.get_block_access_list(block_hash.into()).await?)
     }
 
     /// Handler for: `eth_getBlockAccessListByBlockNumber`
     async fn block_access_list_by_block_number(
         &self,
         number: BlockNumberOrTag,
-    ) -> RpcResult<Option<Value>> {
+    ) -> RpcResult<Option<BlockAccessList>> {
         trace!(target: "rpc::eth", ?number, "Serving eth_getBlockAccessListByBlockNumber");
 
-        let bal = self.get_block_access_list(number.into()).await?;
-        let json = serde_json::to_value(&bal)
-            .map_err(|e| EthApiError::Internal(reth_errors::RethError::msg(e.to_string())))?;
-
-        Ok(Some(json))
+        Ok(self.get_block_access_list(number.into()).await?)
     }
 
     /// Handler for: `eth_getBlockAccessList`
-    async fn block_access_list(&self, block_id: BlockId) -> RpcResult<Option<Value>> {
+    async fn block_access_list(&self, block_id: BlockId) -> RpcResult<Option<BlockAccessList>> {
         trace!(target: "rpc::eth", ?block_id, "Serving eth_getBlockAccessList");
 
-        let bal = self.get_block_access_list(block_id).await?;
-        let json = serde_json::to_value(&bal)
-            .map_err(|e| EthApiError::Internal(reth_errors::RethError::msg(e.to_string())))?;
-
-        Ok(Some(json))
+        Ok(self.get_block_access_list(block_id).await?)
     }
 
     /// Handler for: `eth_getBlockAccessListRaw`
