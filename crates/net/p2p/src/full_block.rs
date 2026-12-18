@@ -13,7 +13,7 @@ use alloy_eip7928::bal::RawBal;
 use alloy_primitives::{Bytes, Sealable, B256};
 use core::marker::PhantomData;
 use futures::FutureExt;
-use reth_consensus::Consensus;
+use reth_consensus::{Consensus, ConsensusError};
 use reth_eth_wire_types::{BlockAccessLists, EthNetworkPrimitives, NetworkPrimitives};
 use reth_network_peers::{PeerId, WithPeerId};
 use reth_primitives_traits::{Block, SealedBlock, SealedBlockWith, SealedHeader};
@@ -66,8 +66,7 @@ where
     ///
     /// Note: this future is cancel safe
     ///
-    /// Caution: This does no validation of body (transactions) response but guarantees that the
-    /// [`SealedHeader`] matches the requested hash.
+    /// Checks the requested hash, body commitments and downloaded auxiliary data.
     pub fn get_full_block(&self, hash: B256) -> FetchFullBlockFuture<Client> {
         FetchFullBlockFuture::new(self.client.clone(), self.consensus.clone(), hash)
     }
@@ -76,9 +75,8 @@ where
     ///
     /// Note: this future is cancel safe.
     ///
-    /// Caution: This does no validation of body (transactions) responses but guarantees that
-    /// the headers form a valid range starting at the requested hash, and that the number of
-    /// headers and bodies received matches the requested limit.
+    /// Checks the header range, body commitments and downloaded auxiliary data.
+    /// Only rejected bodies are requested again after validation.
     ///
     /// The returned future yields bodies in falling order, i.e. with descending block numbers.
     pub fn get_full_block_range(
@@ -112,8 +110,7 @@ where
     ///
     /// Note: this future is cancel safe
     ///
-    /// Caution: This does no validation of body (transactions) response but guarantees that the
-    /// [`SealedHeader`] matches the requested hash.
+    /// Checks the requested hash, body commitments and downloaded auxiliary data.
     pub fn get_full_block_with_access_lists(
         &self,
         hash: B256,
@@ -126,8 +123,7 @@ where
     ///
     /// Note: this future is cancel safe
     ///
-    /// Caution: This does no validation of body (transactions) response but guarantees that the
-    /// [`SealedHeader`] matches the requested hash.
+    /// Checks the requested hash, body commitments and downloaded auxiliary data.
     pub fn get_full_block_with_access_lists_with_requirement(
         &self,
         hash: B256,
@@ -183,6 +179,18 @@ where
     }
 }
 
+/// Check commitments before auxiliary data. The latter may discard expired sidecars,
+/// so return the checked body. A failure rejects this response, not the block hash.
+fn validate_body<B: Block>(
+    consensus: &dyn Consensus<B>,
+    header: &SealedHeader<B::Header>,
+    mut body: B::Body,
+) -> Result<B::Body, ConsensusError> {
+    consensus.validate_body_against_header(&body, header)?;
+    consensus.validate_downloaded_body(header, &mut body)?;
+    Ok(body)
+}
+
 /// A future that downloads a full block from the network.
 ///
 /// This will attempt to fetch both the header and body for the given block hash at the same time.
@@ -197,7 +205,7 @@ where
     hash: B256,
     request: FullBlockRequest<Client>,
     header: Option<SealedHeader<Client::Header>>,
-    body: Option<BodyResponse<Client::Body>>,
+    body: Option<WithPeerId<Client::Body>>,
 }
 
 impl<Client> FetchFullBlockFuture<Client>
@@ -230,40 +238,18 @@ where
 
     /// Returns the [`SealedBlock`] if the request is complete and valid.
     fn take_block(&mut self) -> Option<SealedBlock<Client::Block>> {
-        if self.header.is_none() || self.body.is_none() {
-            return None
-        }
-
-        let header = self.header.take().unwrap();
-        let resp = self.body.take().unwrap();
-        match resp {
-            BodyResponse::Validated(body) => Some(SealedBlock::from_sealed_parts(header, body)),
-            BodyResponse::PendingValidation(resp) => {
-                // ensure the block is valid, else retry
-                if let Err(err) = self.consensus.validate_body_against_header(resp.data(), &header)
-                {
-                    debug!(target: "downloaders", %err, hash=?header.hash(), "Received wrong body");
-                    self.client.report_bad_message(resp.peer_id());
-                    self.header = Some(header);
-                    self.request.body = Some(self.client.get_block_body(self.hash));
-                    return None
-                }
-                Some(SealedBlock::from_sealed_parts(header, resp.into_data()))
-            }
-        }
-    }
-
-    fn on_block_response(&mut self, resp: WithPeerId<Client::Body>) {
-        if let Some(ref header) = self.header {
-            if let Err(err) = self.consensus.validate_body_against_header(resp.data(), header) {
+        // Header and body can arrive in either order. Validate once both are available.
+        let header = self.header.as_ref()?;
+        let (peer, body) = self.body.take()?.split();
+        match validate_body(self.consensus.as_ref(), header, body) {
+            Ok(body) => Some(SealedBlock::from_sealed_parts(self.header.take()?, body)),
+            Err(err) => {
                 debug!(target: "downloaders", %err, hash=?header.hash(), "Received wrong body");
-                self.client.report_bad_message(resp.peer_id());
-                return
+                self.client.report_bad_message(peer);
+                self.request.body = Some(self.client.get_block_body(self.hash));
+                None
             }
-            self.body = Some(BodyResponse::Validated(resp.into_data()));
-            return
         }
-        self.body = Some(BodyResponse::PendingValidation(resp));
     }
 }
 
@@ -308,11 +294,7 @@ where
                 }
                 ResponseResult::Body(res) => {
                     match res {
-                        Ok(maybe_body) => {
-                            if let Some(body) = maybe_body.transpose() {
-                                this.on_block_response(body);
-                            }
-                        }
+                        Ok(maybe_body) => this.body = maybe_body.transpose(),
                         Err(err) => {
                             debug!(target: "downloaders", %err, ?this.hash, "Body download failed");
                         }
@@ -676,9 +658,9 @@ enum ResponseResult<H, B> {
 /// The response of a body request.
 #[derive(Debug)]
 enum BodyResponse<B> {
-    /// Already validated against transaction root of header
+    /// Body commitments and downloaded auxiliary data have been checked.
     Validated(B),
-    /// Still needs to be validated against header
+    /// Still needs both checks.
     PendingValidation(WithPeerId<B>),
 }
 /// A future that downloads a range of full blocks from the network.
@@ -767,24 +749,20 @@ where
 
         for header in &headers {
             if let Some(body_resp) = self.bodies.remove(header) {
-                // validate body w.r.t. the hashes in the header, only inserting into the response
                 let body = match body_resp {
                     BodyResponse::Validated(body) => body,
                     BodyResponse::PendingValidation(resp) => {
-                        // ensure the block is valid, else retry
-                        if let Err(err) =
-                            self.consensus.validate_body_against_header(resp.data(), header)
-                        {
-                            debug!(target: "downloaders", %err, hash=?header.hash(), "Received wrong body in range response");
-                            self.client.report_bad_message(resp.peer_id());
-
-                            // get body that doesn't match, put back into vecdeque, and retry it
-                            self.pending_headers.push_back(header.clone());
-                            needs_retry = true;
-                            continue
+                        let (peer, body) = resp.split();
+                        match validate_body(self.consensus.as_ref(), header, body) {
+                            Ok(body) => body,
+                            Err(err) => {
+                                debug!(target: "downloaders", %err, hash=?header.hash(), "Received wrong body in range response");
+                                self.client.report_bad_message(peer);
+                                self.pending_headers.push_back(header.clone());
+                                needs_retry = true;
+                                continue
+                            }
                         }
-
-                        resp.into_data()
                     }
                 };
 
@@ -1216,6 +1194,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use reth_consensus::test_utils::TestConsensus;
     use reth_ethereum_primitives::BlockBody;
 
     use super::*;
@@ -1665,20 +1644,38 @@ mod tests {
     }
 
     #[derive(Clone, Debug)]
+    enum BodyFailure {
+        Timeout(usize),
+        MissingSidecar(Arc<TestConsensus>),
+    }
+
+    #[derive(Clone, Debug)]
     struct FailingBodiesClient {
         inner: TestFullBlockClient,
-        fail_on: usize,
-        body_requests: Arc<AtomicUsize>,
+        failure: BodyFailure,
+        body_requests: Arc<Mutex<Vec<Vec<B256>>>>,
     }
 
     impl FailingBodiesClient {
-        fn new(inner: TestFullBlockClient, fail_on: usize) -> Self {
-            Self { inner, fail_on, body_requests: Arc::new(AtomicUsize::new(0)) }
+        fn new(inner: TestFullBlockClient, failure: BodyFailure) -> Self {
+            Self { inner, failure, body_requests: Default::default() }
+        }
+
+        // The generic Ethereum body has no BSC sidecars. Model a missing sidecar by
+        // rejecting only the first downloaded body, after its header check succeeds.
+        fn missing_sidecar(inner: TestFullBlockClient) -> FullBlockClient<Self> {
+            let consensus = Arc::new(TestConsensus::default());
+            consensus.set_fail_downloaded_body(true);
+            let client = Self::new(inner, BodyFailure::MissingSidecar(consensus.clone()));
+            FullBlockClient::new(client, consensus)
         }
     }
 
     impl DownloadClient for FailingBodiesClient {
         fn report_bad_message(&self, peer_id: PeerId) {
+            if let BodyFailure::MissingSidecar(consensus) = &self.failure {
+                consensus.set_fail_downloaded_body(false);
+            }
             self.inner.report_bad_message(peer_id);
         }
 
@@ -1710,8 +1707,10 @@ mod tests {
             priority: Priority,
             range_hint: Option<RangeInclusive<u64>>,
         ) -> Self::Output {
-            let attempt = self.body_requests.fetch_add(1, Ordering::SeqCst);
-            if attempt == self.fail_on {
+            let mut requests = self.body_requests.lock();
+            let attempt = requests.len();
+            requests.push(hashes.clone());
+            if matches!(self.failure, BodyFailure::Timeout(n) if n == attempt) {
                 return futures::future::ready(Err(RequestError::Timeout))
             }
 
@@ -1766,7 +1765,7 @@ mod tests {
         client.set_soft_limit(2);
         let (header, _) = insert_headers_into_client(&client, 0..3);
 
-        let client = FailingBodiesClient::new(client, 1);
+        let client = FailingBodiesClient::new(client, BodyFailure::Timeout(1));
         let body_requests = Arc::clone(&client.body_requests);
         let client = FullBlockClient::test_client(client);
 
@@ -1776,7 +1775,42 @@ mod tests {
                 .expect("body request retry should complete");
 
         assert_eq!(received.len(), 3);
-        assert_eq!(body_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(body_requests.lock().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn single_block_retries_missing_sidecar() {
+        for body_first in [false, true] {
+            let inner = TestFullBlockClient::default();
+            let (header, body) = insert_headers_into_client(&inner, 0..1);
+            let hash = header.hash();
+            let client = FailingBodiesClient::missing_sidecar(inner);
+            let mut download = client.get_full_block(hash);
+            if body_first {
+                // Hold the header back for one poll so the body must wait for validation.
+                let header_request = download.request.header.take();
+                assert!(futures::poll!(&mut download).is_pending());
+                download.request.header = header_request;
+            }
+
+            let received = timeout(Duration::from_secs(1), download).await.unwrap();
+            assert_eq!(received, SealedBlock::from_sealed_parts(header, body));
+            assert_eq!(*client.client.body_requests.lock(), [vec![hash], vec![hash]]);
+        }
+    }
+
+    #[tokio::test]
+    async fn range_retries_only_body_with_missing_sidecar() {
+        let inner = TestFullBlockClient::default();
+        let (head, _) = insert_headers_into_client(&inner, 0..3);
+        let client = FailingBodiesClient::missing_sidecar(inner);
+        let download = client.get_full_block_range(head.hash(), 3);
+        let blocks = timeout(Duration::from_secs(1), download).await.unwrap();
+
+        let hashes: Vec<_> = blocks.iter().map(|block| block.hash()).collect();
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(hashes[0], head.hash());
+        assert_eq!(*client.client.body_requests.lock(), [hashes, vec![head.hash()]]);
     }
 
     #[tokio::test]
