@@ -159,7 +159,7 @@ where
             return Ok(())
         }
 
-        self.apply_pre_execution_changes(block, db)?;
+        self.apply_replay_pre_execution_changes(block, db)?;
 
         let evm_env = self.evm_env_for_header(block.sealed_block().sealed_header())?;
         let mut evm = self.evm_config().evm_with_env(db, evm_env);
@@ -177,7 +177,7 @@ where
         block: &RecoveredBlock<BlockTy<Self::Primitives>>,
         target_tx_index: usize,
     ) -> Result<usize, Self::Error> {
-        self.apply_pre_execution_changes(block, db)?;
+        self.apply_replay_pre_execution_changes(block, db)?;
         let evm_env = self.evm_env_for_header(block.sealed_block().sealed_header())?;
         let mut evm = self.evm_config().evm_with_env(db, evm_env);
         self.replay_transactions_with_log_count(
@@ -207,7 +207,7 @@ where
             // the BAL also covers the block's pre-execution changes
             attach_bal_before_tx(db, bal, target_tx_index);
         } else {
-            self.apply_pre_execution_changes(block, db)?;
+            self.apply_replay_pre_execution_changes(block, db)?;
         }
 
         let evm_env = self.evm_env_for_header(block.sealed_block().sealed_header())?;
@@ -323,7 +323,7 @@ where
                 let block_timestamp = evm_env.block_env.timestamp().saturating_to();
                 let base_fee = evm_env.block_env.basefee();
 
-                this.apply_pre_execution_changes(&block, &mut db)?;
+                this.apply_replay_pre_execution_changes(&block, &mut db)?;
 
                 // prepare transactions, we do everything upfront to reduce time spent with open
                 // state
@@ -441,6 +441,22 @@ where
         R: Send + 'static,
     {
         self.trace_block_until_with_inspector(block_id, block, None, insp_setup, f)
+    }
+
+    /// Prepares parent state for replay of a block already validated by the node.
+    fn apply_replay_pre_execution_changes(
+        &self,
+        block: &RecoveredBlock<ProviderBlock<Self::Provider>>,
+        db: &mut StateCacheDb,
+    ) -> Result<(), Self::Error> {
+        let executor = self
+            .evm_config()
+            .executor_for_block(db, block.sealed_block())
+            .map_err(RethError::other)
+            .map_err(Self::Error::from_eth_err)?;
+        self.evm_config()
+            .apply_replay_pre_execution_changes(executor)
+            .map_err(Self::Error::from_eth_err)
     }
 
     /// Applies chain-specific state transitions required before executing a block.

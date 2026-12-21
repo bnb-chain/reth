@@ -119,6 +119,11 @@ where
     }
 }
 
+enum TraceBlockSource {
+    Stored,
+    Unverified,
+}
+
 // === impl DebugApi ===
 
 impl<Eth> DebugApi<Eth>
@@ -134,6 +139,7 @@ where
     /// Trace the entire block asynchronously
     async fn trace_block(
         &self,
+        source: TraceBlockSource,
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
         evm_env: EvmEnvFor<Eth::Evm>,
         opts: GethDebugTracingOptions,
@@ -142,7 +148,14 @@ where
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let mut results = Vec::with_capacity(block.body().transactions().len());
 
-                eth_api.apply_pre_execution_changes(&block, &mut db)?;
+                match source {
+                    TraceBlockSource::Stored => {
+                        eth_api.apply_replay_pre_execution_changes(&block, &mut db)?
+                    }
+                    TraceBlockSource::Unverified => {
+                        eth_api.apply_pre_execution_changes(&block, &mut db)?
+                    }
+                }
 
                 let block_env = evm_env.block_env.clone();
 
@@ -215,7 +228,7 @@ where
                 let tx_count = block.body().transactions().len();
                 let mut results = Vec::with_capacity(tx_count);
 
-                eth_api.apply_pre_execution_changes(&block, &mut db)?;
+                eth_api.apply_replay_pre_execution_changes(&block, &mut db)?;
 
                 let block_env = evm_env.block_env.clone();
                 let mut transactions = block.transactions_recovered().enumerate().peekable();
@@ -347,7 +360,13 @@ where
             }
             .map_err(Eth::Error::from_eth_err)?;
 
-        self.trace_block(Arc::new(block.into_recovered_with_signers(senders)), evm_env, opts).await
+        self.trace_block(
+            TraceBlockSource::Unverified,
+            Arc::new(block.into_recovered_with_signers(senders)),
+            evm_env,
+            opts,
+        )
+        .await
     }
 
     /// Replays a block and returns the trace of each transaction.
@@ -367,7 +386,7 @@ where
         }
         let evm_env = self.eth_api().evm_env_for_header(block.sealed_block().sealed_header())?;
 
-        self.trace_block(block, evm_env, opts).await
+        self.trace_block(TraceBlockSource::Stored, block, evm_env, opts).await
     }
 
     /// Trace the transaction according to the provided options.
@@ -1591,7 +1610,9 @@ where
             .to_rpc_result()?;
 
         let opts = opts.map(|o| o.tracing_options).unwrap_or_default();
-        self.trace_block(entry.block.clone(), evm_env, opts).await.map_err(Into::into)
+        self.trace_block(TraceBlockSource::Unverified, entry.block.clone(), evm_env, opts)
+            .await
+            .map_err(Into::into)
     }
 }
 

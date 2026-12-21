@@ -374,6 +374,17 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
         Ok(self.create_executor(evm, ctx))
     }
 
+    /// Applies pre-block state transitions for RPC replay of an already validated block.
+    ///
+    /// The executor is consumed before the RPC runs transactions against the resulting state.
+    /// Chains may omit import-only checks here. Raw and bad blocks require full pre-execution.
+    fn apply_replay_pre_execution_changes<DB: Database>(
+        &self,
+        mut executor: BlockExecutorForEvm<'_, Self, DB>,
+    ) -> Result<(), BlockExecutionError> {
+        block::BlockExecutor::apply_pre_execution_changes(&mut executor)
+    }
+
     /// Creates a [`BlockBuilder`]. Should be used when building a new block.
     ///
     /// Block builder wraps an inner [`alloy_evm::block::BlockExecutor`] and has a similar
