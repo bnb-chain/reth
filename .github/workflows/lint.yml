@@ -200,7 +200,7 @@ jobs:
       - run: .github/scripts/install_llvm.sh ubuntu
       - uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
         with:
-          toolchain: ${{ env.PINNED_NIGHTLY }}
+          toolchain: nightly-2026-12-17
           components: rustfmt
       - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
