@@ -10,12 +10,11 @@ use alloy_eips::{
 };
 use alloy_primitives::{BlockHash, BlockNumber, Bytes, Sealable, B128, B256, U64};
 use alloy_rpc_types_engine::{
-    BogotaPayloadFields, CancunPayloadFields, ClientVersionV1, ExecutionData,
-    ExecutionPayloadBodiesV1, ExecutionPayloadBodiesV2, ExecutionPayloadBodyV1,
-    ExecutionPayloadBodyV2, ExecutionPayloadInputV2, ExecutionPayloadSidecar, ExecutionPayloadV1,
-    ExecutionPayloadV3, ExecutionPayloadV4, ForkchoiceState, ForkchoiceUpdated,
-    ForkchoiceUpdatedResponseV2, PayloadId, PayloadStatus, PayloadStatusV2, PraguePayloadFields,
-    MAX_BYTES_PER_INCLUSION_LIST,
+    CancunPayloadFields, ClientVersionV1, ExecutionData, ExecutionPayloadBodiesV1,
+    ExecutionPayloadBodiesV2, ExecutionPayloadBodyV1, ExecutionPayloadBodyV2,
+    ExecutionPayloadInputV2, ExecutionPayloadSidecar, ExecutionPayloadV1, ExecutionPayloadV3,
+    ExecutionPayloadV4, ForkchoiceState, ForkchoiceUpdated, PayloadId, PayloadStatus,
+    PraguePayloadFields,
 };
 use jsonrpsee_core::{server::RpcModule, RpcResult};
 use reth_chainspec::EthereumHardforks;
@@ -48,6 +47,9 @@ const MAX_PAYLOAD_BODIES_LIMIT: u64 = 1024;
 
 /// The upper limit for blobs in `engine_getBlobsVx`.
 const MAX_BLOB_LIMIT: usize = 128;
+
+/// Retain the Alloy 2.7 byte limit for the existing inclusion list endpoint.
+const MAX_BYTES_PER_INCLUSION_LIST: usize = 8192;
 
 /// The Engine API implementation that grants the Consensus layer access to data and
 /// functions in the Execution layer that are crucial for the consensus process.
@@ -301,7 +303,7 @@ where
     pub async fn new_payload_v6(
         &self,
         payload: PayloadT::ExecutionData,
-    ) -> EngineApiResult<PayloadStatusV2> {
+    ) -> EngineApiResult<PayloadStatus> {
         let payload_or_attrs = PayloadOrAttributes::<
             '_,
             PayloadT::ExecutionData,
@@ -311,14 +313,14 @@ where
             .validator
             .validate_version_specific_fields(EngineApiMessageVersion::V6, payload_or_attrs)?;
 
-        Ok(self.inner.beacon_consensus.new_payload(payload).await?.into())
+        Ok(self.inner.beacon_consensus.new_payload(payload).await?)
     }
 
     /// Metrics version of `new_payload_v6`.
     pub async fn new_payload_v6_metered(
         &self,
         payload: PayloadT::ExecutionData,
-    ) -> EngineApiResult<PayloadStatusV2> {
+    ) -> EngineApiResult<PayloadStatus> {
         let start = Instant::now();
         let result = Self::new_payload_v6(self, payload).await;
         self.inner.metrics.latency.new_payload_v6.record(start.elapsed());
@@ -455,16 +457,13 @@ where
         state: ForkchoiceState,
         payload_attrs: Option<EngineT::PayloadAttributes>,
         custody_columns: Option<B128>,
-    ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
+    ) -> EngineApiResult<ForkchoiceUpdated> {
         if let Some(custody_columns) = custody_columns {
             self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
 
-        // Todo: Validate IL and populate `inclusion_list_satisfied` properly and test.
-        Ok(self
-            .validate_and_execute_forkchoice(EngineApiMessageVersion::V5, state, payload_attrs)
-            .await?
-            .into())
+        self.validate_and_execute_forkchoice(EngineApiMessageVersion::V5, state, payload_attrs)
+            .await
     }
 
     /// Metrics version of `fork_choice_updated_v5`
@@ -473,7 +472,7 @@ where
         state: ForkchoiceState,
         payload_attrs: Option<EngineT::PayloadAttributes>,
         custody_columns: Option<B128>,
-    ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
+    ) -> EngineApiResult<ForkchoiceUpdated> {
         let start = Instant::now();
         let res = Self::fork_choice_updated_v5(self, state, payload_attrs, custody_columns).await;
         self.inner.metrics.latency.fork_choice_updated_v5.record(start.elapsed());
@@ -488,7 +487,7 @@ where
         for pool_tx in self.inner.tx_pool.best_transactions().without_blobs().without_updates() {
             let encoded = pool_tx.encoded_2718_consensus();
             let new_size = total_size + encoded.len();
-            if new_size > MAX_BYTES_PER_INCLUSION_LIST as usize {
+            if new_size > MAX_BYTES_PER_INCLUSION_LIST {
                 break
             }
 
@@ -1473,36 +1472,6 @@ where
         self.new_payload_v5_metered(payload).await
     }
 
-    /// Handler for `engine_newPayloadV6`.
-    ///
-    /// See also <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md#engine_newpayloadv6>
-    async fn new_payload_v6(
-        &self,
-        payload: ExecutionPayloadV4,
-        versioned_hashes: Vec<B256>,
-        parent_beacon_block_root: B256,
-        execution_requests: RequestsOrHash,
-        inclusion_list_transactions: Vec<Bytes>,
-    ) -> RpcResult<PayloadStatusV2> {
-        trace!(target: "rpc::engine", "Serving engine_newPayloadV6");
-        if execution_requests.is_hash() && !self.inner.accept_execution_requests_hash {
-            return Err(EngineApiError::UnexpectedRequestsHash.into());
-        }
-
-        let payload = ExecutionData {
-            payload: payload.into(),
-            sidecar: ExecutionPayloadSidecar::v6(
-                CancunPayloadFields { versioned_hashes, parent_beacon_block_root },
-                PraguePayloadFields { requests: execution_requests },
-                BogotaPayloadFields { inclusion_list_transactions },
-            ),
-        };
-
-        // TODO: perform structural validation of the inclusion list transactions and populate
-        // `inclusion_list_satisfied` for VALID payloads
-        Ok(self.new_payload_v6_metered(payload).await?)
-    }
-
     /// Handler for `engine_forkchoiceUpdatedV1`
     /// See also <https://github.com/ethereum/execution-apis/blob/3d627c95a4d3510a8187dd02e0250ecb4331d27e/src/engine/paris.md#engine_forkchoiceupdatedv1>
     ///
@@ -1551,21 +1520,6 @@ where
         trace!(target: "rpc::engine", "Serving engine_forkchoiceUpdatedV4");
         Ok(self
             .fork_choice_updated_v4_metered(fork_choice_state, payload_attributes, custody_columns)
-            .await?)
-    }
-
-    /// Handler for `engine_forkchoiceUpdatedV5`.
-    ///
-    /// See also <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md#engine_forkchoiceupdatedv5>
-    async fn fork_choice_updated_v5(
-        &self,
-        fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<EngineT::PayloadAttributes>,
-        custody_columns: Option<B128>,
-    ) -> RpcResult<ForkchoiceUpdatedResponseV2> {
-        trace!(target: "rpc::engine", "Serving engine_forkchoiceUpdatedV5");
-        Ok(self
-            .fork_choice_updated_v5_metered(fork_choice_state, payload_attributes, custody_columns)
             .await?)
     }
 
@@ -2048,9 +2002,7 @@ mod tests {
 
         let res = EngineApiServer::get_inclusion_list_v1(&api).await.unwrap();
         assert_eq!(res, vec![expected]);
-        assert!(
-            res.iter().map(|tx| tx.len()).sum::<usize>() <= MAX_BYTES_PER_INCLUSION_LIST as usize
-        );
+        assert!(res.iter().map(|tx| tx.len()).sum::<usize>() <= MAX_BYTES_PER_INCLUSION_LIST);
     }
 
     /// Signs candidate transactions because signature lengths affect the final encoded size.
@@ -2071,7 +2023,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_inclusion_list_v1_transaction_byte_boundaries() {
-        let limit = MAX_BYTES_PER_INCLUSION_LIST as usize;
+        let limit = MAX_BYTES_PER_INCLUSION_LIST;
         for typed in [false, true] {
             for size in [limit - 3, limit, limit + 1] {
                 let pool = eth_test_pool();
@@ -2091,7 +2043,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_inclusion_list_v1_cumulative_transaction_byte_boundaries() {
-        let limit = MAX_BYTES_PER_INCLUSION_LIST as usize;
+        let limit = MAX_BYTES_PER_INCLUSION_LIST;
         for extra in [0, 1] {
             let pool = eth_test_pool();
             let first = inclusion_list_transaction(limit / 2, false, 3_000_000_000);

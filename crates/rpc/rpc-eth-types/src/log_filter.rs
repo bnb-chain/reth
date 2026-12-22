@@ -1,24 +1,8 @@
-//! A log filter that remembers how many topic positions the caller actually specified.
+//! A log filter that exposes the number of topic positions specified by the caller.
 //!
-//! [`Filter`] stores topics as a fixed `[Topic; 4]` where an empty entry means "wildcard", so the
-//! number of positions present in the request is lost during deserialization: `topics: []` and
-//! `topics: [[], [], []]` both become four empty sets.
-//!
-//! That distinction is load-bearing. Per `eth_getLogs`, a filter naming N topic positions only
-//! matches logs carrying at least N topics — an empty array makes a position match anything, it
-//! does not make the position optional. go-ethereum enforces this with an explicit length check
-//! before comparing positions (`filterLogs` in `eth/filters/filter.go`):
-//!
-//! ```text
-//! if len(topics) > len(log.Topics) {
-//!     continue Logs
-//! }
-//! ```
-//!
-//! Without the count, `Filter::matches` cannot reproduce that rule: its `matches_topics` accepts a
-//! filter position that has no counterpart in the log whenever that position is a wildcard, so a
-//! two-topic log satisfies a three-position filter. Restoring the count here is what makes the
-//! check possible.
+//! Alloy preserves trailing wildcard positions in JSON and enforces them in
+//! [`Filter::matches_topics`]. BSC callers also use the position count independently
+//! of topic values. For example, three wildcard positions require at least three topics.
 
 use alloy_primitives::B256;
 use alloy_rpc_types_eth::Filter;
@@ -31,9 +15,7 @@ const MAX_TOPICS: usize = 4;
 
 /// A [`Filter`] paired with the number of topic positions named in the request.
 ///
-/// Derefs to the inner [`Filter`], so this can be used anywhere a filter is expected. Use
-/// [`LogFilter::matches_topic_count`] to apply the position-count rule that [`Filter`] alone cannot
-/// express — see the [module docs](self) for why.
+/// Derefs to the inner [`Filter`]. Use [`LogFilter::matches_topic_count`] for a length-only check.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogFilter {
     filter: Filter,
@@ -67,8 +49,7 @@ impl LogFilter {
 
     /// Returns `true` if the log carries at least as many topics as the request named.
     ///
-    /// This is the check [`Filter::matches`] cannot perform, and must be applied *in addition* to
-    /// it. A filter that named no positions imposes no constraint.
+    /// A filter that named no positions imposes no length constraint.
     pub const fn matches_topic_count(&self, topics: &[B256]) -> bool {
         topics.len() >= self.topic_positions
     }
@@ -85,8 +66,7 @@ impl Deref for LogFilter {
 impl From<Filter> for LogFilter {
     /// Builds a [`LogFilter`] from a [`Filter`] that was not deserialized from a request.
     ///
-    /// The position count is unrecoverable at this point, so this imposes no length constraint —
-    /// preserving the previous behaviour for internally constructed filters.
+    /// No additional length constraint is imposed on internally constructed filters.
     fn from(filter: Filter) -> Self {
         Self { filter, topic_positions: 0 }
     }
@@ -214,21 +194,17 @@ mod tests {
     }
 
     #[test]
-    fn serialize_drops_trailing_wildcards_so_a_round_trip_only_loosens() {
+    fn serialization_preserves_trailing_wildcard_positions() {
         let filter = parse(r#"{"topics":[[],[],[]]}"#);
         let json = serde_json::to_string(&filter).unwrap();
         let round_tripped: LogFilter = serde_json::from_str(&json).unwrap();
 
         assert_eq!(round_tripped.filter(), filter.filter());
-        // `Filter::serialize` truncates trailing empty positions, so all-wildcard topics come back
-        // as `[]`. The count is therefore lost across a serialize/deserialize hop, which means the
-        // constraint can only ever relax, never wrongly reject. Requests are parsed from the
-        // caller's JSON directly, so this does not affect the server path; it does mean the
-        // generated Rust client cannot express the constraint, which matches today's behaviour.
-        assert!(json.contains(r#""topics":[]"#), "{json}");
-        assert_eq!(round_tripped.topic_positions(), 0);
+        assert_eq!(json, r#"{"topics":[null,null,null]}"#);
+        assert_eq!(round_tripped.topic_positions(), 3);
+        assert!(!round_tripped.matches_topics(&topics(2)));
+        assert!(round_tripped.matches_topics(&topics(3)));
 
-        // A concrete topic pins the length, so that part does survive.
         let pinned = parse(
             r#"{"topics":[[],[],["0x0000000000000000000000000000000000000000000000000000000000000009"]]}"#,
         );

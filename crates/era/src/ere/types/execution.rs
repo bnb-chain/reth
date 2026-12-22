@@ -260,9 +260,11 @@ pub struct SlimReceipt {
     pub logs: Vec<Log>,
 }
 
-impl From<SlimReceipt> for ReceiptEnvelope {
+impl TryFrom<SlimReceipt> for ReceiptEnvelope {
+    type Error = alloy_consensus::error::ValueError<alloy_consensus::ReceiptWithBloom<Receipt>>;
+
     /// Restores the bloom that the slim form omits, recomputing it from the logs.
-    fn from(receipt: SlimReceipt) -> Self {
+    fn try_from(receipt: SlimReceipt) -> Result<Self, Self::Error> {
         let SlimReceipt { tx_type, status, cumulative_gas_used, logs } = receipt;
         let receipt = Receipt { status, cumulative_gas_used, logs };
 
@@ -836,6 +838,18 @@ mod tests {
         let decoded = compressed.decode_receipts().unwrap();
 
         assert_eq!(decoded, receipts);
+    }
+
+    #[test]
+    fn slim_receipt_cannot_reconstruct_a_frame_payload() {
+        let slim = SlimReceipt {
+            tx_type: TxType::Eip8141,
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: 21_000,
+            logs: vec![],
+        };
+        let err = ReceiptEnvelope::try_from(slim).unwrap_err();
+        assert_eq!(err.to_string(), "EIP-8141 receipts require a FrameReceiptPayload");
     }
 
     #[test]

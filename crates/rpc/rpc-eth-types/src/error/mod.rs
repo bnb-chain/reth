@@ -474,6 +474,8 @@ impl From<EthTxEnvError> for EthApiError {
                 Self::InvalidTransaction(RpcInvalidTransactionError::TipVeryHigh)
             }
             EthTxEnvError::Input(err) => Self::TransactionInputError(err),
+            err @ (EthTxEnvError::Eip8141InvalidOuterFields |
+            EthTxEnvError::Eip8141InvalidFields(_)) => Self::InvalidParams(err.to_string()),
             EthTxEnvError::BlobTransactionIsCreate => {
                 Self::InvalidTransaction(RpcInvalidTransactionError::BlobTransactionIsCreate)
             }

@@ -5,8 +5,9 @@ use crate::{
 use alloy_consensus::{
     error::ValueError,
     transaction::{Recovered, TxEip4844Variant},
-    TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxLegacy, TxType,
+    TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxEip8141, TxLegacy, TxType,
 };
+use alloy_eips::eip8141::{TransactionFees, MAX_FRAME_FEE};
 use alloy_primitives::{Address, TxKind, U256};
 use alloy_rpc_types_eth::{
     request::TransactionInputError, Log, TransactionInfo, TransactionRequest,
@@ -20,7 +21,7 @@ use reth_primitives_traits::{
     TransactionMeta, TxTy,
 };
 use reth_rpc_traits::{FromConsensusHeader, FromConsensusTx, TryIntoSimTx, TxInfoMapper};
-use std::{convert::Infallible, error::Error, fmt, fmt::Debug, marker::PhantomData};
+use std::{borrow::Cow, convert::Infallible, error::Error, fmt, fmt::Debug, marker::PhantomData};
 
 /// Input for [`RpcConvert::convert_receipts`].
 #[derive(Debug, Clone)]
@@ -378,6 +379,12 @@ pub enum EthTxEnvError {
     /// EIP-7702 transaction has no call target.
     #[error("EIP-7702 authorization list has invalid fields")]
     AuthorizationListInvalidFields,
+    /// A frame request includes fields outside its canonical envelope.
+    #[error("EIP-8141 transaction request contains non-canonical outer fields")]
+    Eip8141InvalidOuterFields,
+    /// A frame request has invalid fields or lacks an independent gas limit.
+    #[error("{0}")]
+    Eip8141InvalidFields(&'static str),
 }
 
 impl<Env> TryIntoTxEnv<RecoveredTxEnvelope, Env> for TransactionRequest
@@ -458,15 +465,15 @@ fn transaction_request_to_evm2(
     mut request: TransactionRequest,
     evm_env: &impl EvmEnv,
 ) -> Result<RecoveredTxEnvelope, EthTxEnvError> {
+    if request.preferred_type() == TxType::Eip8141 {
+        return frame_request_to_evm2(request, evm_env.chain_id());
+    }
     let tx_type = request.minimal_tx_type();
     let CallFees { max_priority_fee_per_gas, gas_price, max_fee_per_blob_gas } =
         normalize_transaction_request(&mut request, evm_env)?;
     let TransactionRequest {
         from,
         to,
-        gas_price: _,
-        max_fee_per_gas: _,
-        max_priority_fee_per_gas: _,
         gas,
         value,
         input,
@@ -474,10 +481,8 @@ fn transaction_request_to_evm2(
         access_list,
         chain_id,
         blob_versioned_hashes,
-        max_fee_per_blob_gas: _,
         authorization_list,
-        transaction_type: _,
-        sidecar: _,
+        ..
     } = request;
     let input = input.try_into_unique_input()?.unwrap_or_default();
     let caller = from.unwrap_or_default();
@@ -551,8 +556,71 @@ fn transaction_request_to_evm2(
             }
             .into(),
         ),
+        TxType::Eip8141 => return Err(EthTxEnvError::Eip8141InvalidOuterFields),
     };
     Ok(Recovered::new_unchecked(tx, caller))
+}
+
+fn frame_request_to_evm2(
+    mut request: TransactionRequest,
+    chain_id: u64,
+) -> Result<RecoveredTxEnvelope, EthTxEnvError> {
+    normalize_frame_request(&mut request)?;
+    let sender = request.from.unwrap_or_default();
+    let priority_fee = request.frame_priority_fee().unwrap_or_default();
+    let frames = request.frames.unwrap_or_default();
+    if frames.is_empty() || frames.len() > alloy_eips::eip8141::MAX_FRAMES {
+        return Err(EthTxEnvError::Eip8141InvalidFields("expected between 1 and 64 frames"));
+    }
+    let tx = TxEip8141 {
+        chain_id: request.chain_id.unwrap_or(chain_id),
+        nonce: request.nonce.unwrap_or_default(),
+        nonce_keys: Some(request.nonce_keys.unwrap_or_default()),
+        sender,
+        frames: frames
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<_, _>>()
+            .map_err(EthTxEnvError::Eip8141InvalidFields)?,
+        fees: TransactionFees {
+            max_fee: request.max_fee.unwrap_or(MAX_FRAME_FEE),
+            max_priority_fee_per_gas: priority_fee,
+        },
+        blob_versioned_hashes: request.blob_versioned_hashes.unwrap_or_default(),
+    };
+    Ok(Recovered::new_unchecked(TxEnvelope::Eip8141(tx), sender))
+}
+
+/// Validates frame fields and resolves sidecar commitments before fee accounting or execution.
+fn normalize_frame_request(request: &mut TransactionRequest) -> Result<(), EthTxEnvError> {
+    ensure_frame_request_fields(request)?;
+    if let Cow::Owned(hashes) =
+        request.frame_blob_hashes().map_err(EthTxEnvError::Eip8141InvalidFields)?
+    {
+        request.blob_versioned_hashes = Some(hashes);
+    }
+    Ok(())
+}
+
+/// Rejects outer RPC fields that would be discarded when building a canonical frame envelope.
+fn ensure_frame_request_fields(request: &TransactionRequest) -> Result<(), EthTxEnvError> {
+    if request.nonce_keys.as_ref().is_some_and(|keys| !keys.is_empty()) {
+        return Err(EthTxEnvError::Eip8141InvalidFields("nonce keys must be empty"));
+    }
+    if request.to.is_some() ||
+        request.transaction_type.is_some_and(|ty| ty != u8::from(TxType::Eip8141)) ||
+        request.gas_price.is_some() ||
+        request.gas.is_some() ||
+        request.max_fee_per_gas.is_some() ||
+        request.max_fee_per_blob_gas.is_some() ||
+        request.value.is_some_and(|value| !value.is_zero()) ||
+        request.input.unique_input()?.is_some_and(|input| !input.is_empty()) ||
+        request.access_list.is_some() ||
+        request.authorization_list.is_some()
+    {
+        return Err(EthTxEnvError::Eip8141InvalidOuterFields);
+    }
+    Ok(())
 }
 
 /// Converts rpc transaction requests into transaction environment using a closure.
@@ -977,5 +1045,49 @@ where
         total_difficulty: Option<U256>,
     ) -> Result<RpcHeader<Self::Network>, Self::Error> {
         Ok(self.header_converter.convert_header(header, block_size, total_difficulty)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_rpc_types_eth::FrameRequest;
+
+    #[test]
+    fn frame_request_preserves_budgets_and_full_width_priority_fee() {
+        let mut request = TransactionRequest {
+            frames: Some(vec![FrameRequest {
+                execution_gas: Some(21_000),
+                state_gas: Some(0),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let priority = U256::from(u128::MAX) + U256::from(1);
+        request.set_frame_priority_fee(priority);
+
+        let tx = frame_request_to_evm2(request, 56).unwrap();
+        let TxEnvelope::Eip8141(tx) = tx.inner() else { panic!("expected a frame transaction") };
+        assert_eq!(tx.chain_id, 56);
+        assert_eq!(tx.fees.max_priority_fee_per_gas, priority);
+        assert_eq!(tx.frames[0].limits.execution, 21_000);
+        assert_eq!(tx.frames[0].limits.state, 0);
+    }
+
+    #[test]
+    fn frame_request_rejects_missing_budgets_and_outer_gas() {
+        let mut request = TransactionRequest {
+            frames: Some(vec![FrameRequest { execution_gas: Some(1), ..Default::default() }]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            frame_request_to_evm2(request.clone(), 56),
+            Err(EthTxEnvError::Eip8141InvalidFields("missing frame stateGas"))
+        ));
+        request.gas = Some(21_000);
+        assert!(matches!(
+            frame_request_to_evm2(request, 56),
+            Err(EthTxEnvError::Eip8141InvalidOuterFields)
+        ));
     }
 }

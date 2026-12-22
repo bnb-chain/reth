@@ -641,6 +641,8 @@ where
         let max_used_gas = Some(result.total_gas_spent.max(result.floor_gas));
         let call = if result.status {
             SimCallResult {
+                payer: None,
+                frame_results: None,
                 return_data: result.output,
                 error: None,
                 gas_used,
@@ -667,6 +669,8 @@ where
         } else if result.stop == InstrStop::Revert {
             let error = Err::from_revert(result.output.clone());
             SimCallResult {
+                payer: None,
+                frame_results: None,
                 return_data: Bytes::new(),
                 error: Some(SimulateError {
                     message: error.to_string(),
@@ -681,6 +685,8 @@ where
         } else {
             let error = Err::from_evm_halt(result.stop, tx.gas_limit());
             SimCallResult {
+                payer: None,
+                frame_results: None,
                 return_data: Bytes::new(),
                 error: Some(SimulateError {
                     message: error.to_string(),

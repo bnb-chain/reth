@@ -414,6 +414,10 @@ impl MockTransaction {
     /// * [`MockTransaction::eip2930`]
     /// * [`MockTransaction::eip1559`]
     /// * [`MockTransaction::eip4844`]
+    ///
+    /// # Panics
+    ///
+    /// Panics for EIP-8141, which this mock cannot represent.
     pub fn new_from_type(tx_type: TxType) -> Self {
         match tx_type {
             TxType::Legacy => Self::legacy(),
@@ -421,6 +425,7 @@ impl MockTransaction {
             TxType::Eip1559 => Self::eip1559(),
             TxType::Eip4844 => Self::eip4844(),
             TxType::Eip7702 => Self::eip7702(),
+            TxType::Eip8141 => panic!("MockTransaction does not support EIP-8141 transactions"),
         }
     }
 
@@ -1102,6 +1107,11 @@ impl TryFrom<Recovered<TransactionSigned>> for MockTransaction {
                 size,
                 cost: U256::from(gas_limit) * U256::from(max_fee_per_gas) + value,
             }),
+            Transaction::Eip8141(_) => {
+                Err(TryFromRecoveredTransactionError::UnsupportedTransactionType(
+                    TxType::Eip8141.into(),
+                ))
+            }
         }
     }
 }
@@ -1207,6 +1217,11 @@ impl TryFrom<Recovered<TxEnvelope>> for MockTransaction {
                     size,
                     cost: U256::from(tx.gas_limit) * U256::from(tx.max_fee_per_gas) + tx.value,
                 })
+            }
+            EthereumTxEnvelope::Eip8141(_) => {
+                Err(TryFromRecoveredTransactionError::UnsupportedTransactionType(
+                    TxType::Eip8141.into(),
+                ))
             }
         }
     }
@@ -1816,8 +1831,24 @@ fn test_mock_priority() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::Transaction;
-    use alloy_primitives::U256;
+    use alloy_consensus::{Transaction, TxEip8141};
+    use alloy_primitives::{Sealable, U256};
+
+    #[test]
+    fn mock_rejects_frame_envelopes() {
+        let frame = TxEip8141::default().seal_slow();
+        let signed =
+            Recovered::new_unchecked(TransactionSigned::Eip8141(frame.clone()), Address::ZERO);
+        let envelope = Recovered::new_unchecked(TxEnvelope::Eip8141(frame), Address::ZERO);
+
+        for result in [MockTransaction::try_from(signed), MockTransaction::try_from(envelope)] {
+            assert!(matches!(
+                result,
+                Err(TryFromRecoveredTransactionError::UnsupportedTransactionType(ty))
+                    if ty == u8::from(TxType::Eip8141)
+            ));
+        }
+    }
 
     #[test]
     fn test_mock_transaction_factory() {

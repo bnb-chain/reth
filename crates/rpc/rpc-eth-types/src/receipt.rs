@@ -6,17 +6,18 @@ use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{Address, TxKind};
 use alloy_rpc_types_eth::{Log, TransactionReceipt};
 use reth_chainspec::EthChainSpec;
+use reth_errors::RethError;
 use reth_ethereum_primitives::Receipt;
 use reth_primitives_traits::{NodePrimitives, SealedHeaderFor, TransactionMeta};
 use reth_rpc_convert::transaction::{ConvertReceiptInput, ReceiptConverter};
 use std::sync::Arc;
 
-/// Builds an [`TransactionReceipt`] obtaining the inner receipt envelope from the given closure.
+/// Builds a [`TransactionReceipt`], propagating errors from the inner receipt conversion.
 pub fn build_receipt<N, E>(
     input: ConvertReceiptInput<'_, N>,
     blob_params: Option<BlobParams>,
-    build_rpc_receipt: impl FnOnce(N::Receipt, usize, TransactionMeta) -> E,
-) -> TransactionReceipt<E>
+    build_rpc_receipt: impl FnOnce(N::Receipt, usize, TransactionMeta) -> Result<E, EthApiError>,
+) -> Result<TransactionReceipt<E>, EthApiError>
 where
     N: NodePrimitives,
 {
@@ -33,8 +34,8 @@ where
         TxKind::Call(addr) => (None, Some(Address(*addr))),
     };
 
-    TransactionReceipt {
-        inner: build_rpc_receipt(receipt, next_log_index, meta),
+    Ok(TransactionReceipt {
+        inner: build_rpc_receipt(receipt, next_log_index, meta)?,
         transaction_hash: meta.tx_hash,
         transaction_index: Some(meta.index),
         block_hash: Some(meta.block_hash),
@@ -43,18 +44,18 @@ where
         to,
         gas_used,
         contract_address,
-        effective_gas_price: tx.effective_gas_price(meta.base_fee),
+        effective_gas_price: tx.effective_gas_price_u256(meta.base_fee),
         // EIP-4844 fields
         blob_gas_price,
         blob_gas_used,
-    }
+    })
 }
 
 /// Converter for Ethereum receipts.
 #[derive(derive_more::Debug)]
 pub struct EthReceiptConverter<
     ChainSpec,
-    Builder = fn(Receipt, usize, TransactionMeta) -> ReceiptEnvelope<Log>,
+    Builder = fn(Receipt, usize, TransactionMeta) -> Result<ReceiptEnvelope<Log>, EthApiError>,
 > {
     chain_spec: Arc<ChainSpec>,
     #[debug(skip)]
@@ -95,12 +96,13 @@ impl<ChainSpec> EthReceiptConverter<ChainSpec> {
                             removed: false,
                         }
                     })
-                    .into()
+                    .try_into()
+                    .map_err(|err| EthApiError::Internal(RethError::other(err)))
             },
         }
     }
 
-    /// Sets new builder for the converter.
+    /// Sets the fallible builder used to convert each receipt into its RPC envelope.
     pub fn with_builder<Builder>(
         self,
         build_rpc_receipt: Builder,
@@ -113,7 +115,7 @@ impl<N, ChainSpec, Builder, Rpc> ReceiptConverter<N> for EthReceiptConverter<Cha
 where
     N: NodePrimitives,
     ChainSpec: EthChainSpec + 'static,
-    Builder: Fn(N::Receipt, usize, TransactionMeta) -> Rpc + 'static,
+    Builder: Fn(N::Receipt, usize, TransactionMeta) -> Result<Rpc, EthApiError> + 'static,
 {
     type RpcReceipt = TransactionReceipt<Rpc>;
     type RpcLog = Log;
@@ -138,9 +140,33 @@ where
             .and_then(|input| self.chain_spec.blob_params_at_timestamp(input.meta.timestamp));
 
         for input in inputs {
-            receipts.push(build_receipt(input, blob_params, &self.build_rpc_receipt));
+            receipts.push(build_receipt(input, blob_params, &self.build_rpc_receipt)?);
         }
 
         Ok(receipts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::TxType;
+
+    #[test]
+    fn standard_receipts_require_a_matching_envelope() {
+        let converter = EthReceiptConverter::new(Arc::new(()));
+        let mut receipt = Receipt {
+            tx_type: TxType::Eip1559,
+            success: true,
+            cumulative_gas_used: 21_000,
+            logs: vec![],
+        };
+        let convert = converter.build_rpc_receipt;
+        let envelope = convert(receipt.clone(), 0, TransactionMeta::default()).unwrap();
+        assert!(matches!(envelope, ReceiptEnvelope::Eip1559(_)));
+
+        receipt.tx_type = TxType::Eip8141;
+        let error = convert(receipt, 0, TransactionMeta::default()).unwrap_err();
+        assert!(matches!(error, EthApiError::Internal(_)));
     }
 }
