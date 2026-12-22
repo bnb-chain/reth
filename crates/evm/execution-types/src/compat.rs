@@ -1,7 +1,6 @@
 //! State conversion at the evm2 execution boundary.
 
 use alloy_primitives::{keccak256, B256};
-use evm2::evm::AccountInfo;
 use reth_primitives_traits::Account;
 use reth_trie_common::{HashedPostState, HashedStorage};
 
@@ -17,20 +16,13 @@ pub fn state_update_to_hashed_post_state(update: &StateUpdate) -> HashedPostStat
             continue;
         }
         let hashed_address = keccak256(account.address);
-        let destroyed = account.current.is_none();
-        let info = account.current.clone().unwrap_or_default();
-        let unchanged = account
-            .original
-            .as_ref()
-            .map_or_else(|| info == AccountInfo::default(), |original| info == *original);
-        // EIP-161: a touched account that ends up empty is deleted, unless it never existed.
-        let deleted = destroyed || (info.is_empty() && account.original.is_some());
-        if deleted {
-            hashed_state.accounts.insert(hashed_address, None);
-        } else if !unchanged {
-            hashed_state.accounts.insert(hashed_address, Some(Account::from(&info)));
+        // EVM2 applies EIP-161 at finalization. Before that fork an empty account still exists.
+        if account.current != account.original {
+            hashed_state
+                .accounts
+                .insert(hashed_address, account.current.as_ref().map(Account::from));
         }
-        if !deleted && !account.storage.is_empty() {
+        if account.current.is_some() && !account.storage.is_empty() {
             hashed_state.storages.insert(
                 hashed_address,
                 HashedStorage::from_iter(
@@ -44,6 +36,7 @@ pub fn state_update_to_hashed_post_state(update: &StateUpdate) -> HashedPostStat
     }
     hashed_state
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,21 +44,21 @@ mod tests {
     use evm2::{
         block::bundle_state::StorageSlot,
         evm::{
-            AccountChangeRef, AccountChanges, StateChangeSink, StorageChange, StorageOverlay,
-            StorageSlot as NativeSlot, Tracked,
+            AccountChangeRef, AccountChanges, AccountInfo, StateChangeSink, StorageChange,
+            StorageOverlay, StorageSlot as NativeSlot, Tracked,
         },
     };
 
     #[test]
     fn emptied_account_does_not_emit_storage() {
-        // BSC system execution can drain an account without SELFDESTRUCT. The streamed
-        // update must not resurrect its storage after marking the account for deletion.
+        // EIP-161 removes drained accounts without SELFDESTRUCT. A deleted account
+        // must not regain storage from writes made before finalization.
         let address = Address::with_last_byte(3);
-        let update = StateUpdate {
+        let mut update = StateUpdate {
             accounts: vec![AccountUpdate {
                 address,
                 original: Some(AccountInfo { balance: U256::ONE, ..Default::default() }),
-                current: Some(AccountInfo::default()),
+                current: None,
                 created: false,
                 wiped: false,
                 storage: vec![(U256::ONE, StorageSlot::new_changed(U256::ZERO, U256::from(2)))],
@@ -74,6 +67,12 @@ mod tests {
         let hashed = state_update_to_hashed_post_state(&update);
         assert_eq!(hashed.accounts.get(&keccak256(address)), Some(&None));
         assert!(!hashed.storages.contains_key(&keccak256(address)));
+
+        // Before EIP-161, an empty account can still have a storage trie.
+        update.accounts[0].current = Some(AccountInfo::default());
+        let hashed = state_update_to_hashed_post_state(&update);
+        assert_eq!(hashed.accounts.get(&keccak256(address)), Some(&Some(Account::default())));
+        assert!(hashed.storages.contains_key(&keccak256(address)));
     }
 
     #[test]
@@ -85,6 +84,8 @@ mod tests {
         // Native evm2 emits None when an EIP-161-empty account is deleted. Cover ordinary
         // deletion, touching an existing empty account, creation/deletion, and unchanged state.
         for (original, current, created, selfdestructed) in [
+            (None, Some(&empty), false, false),
+            (Some(&funded), Some(&empty), false, false),
             (Some(&funded), None, false, false),
             (Some(&empty), None, false, false),
             (None, None, true, true),

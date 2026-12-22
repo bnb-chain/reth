@@ -676,12 +676,13 @@ mod tests {
             WITHDRAWAL_REQUEST_ADDRESS,
         },
         interpreter::Word,
+        registry::HandlerError,
         BaseEvmTypes, SpecId,
     };
     use reth_chainspec::{Chain, ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_concurrency::sync::channel;
     use reth_ethereum_primitives::TransactionSigned;
-    use reth_evm::{BlockExecutor, BlockExecutorFactory, CommitChanges};
+    use reth_evm::{BlockExecutor, BlockExecutorFactory, BlockValidationError, CommitChanges};
     use reth_primitives_traits::Recovered;
     use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
@@ -1176,6 +1177,11 @@ mod tests {
         };
         executor.execute_transaction(blob_tx(0)).expect("seven blobs fit the first segment cap");
         let err = executor.execute_transaction(blob_tx(1)).unwrap_err();
-        assert!(err.to_string().contains("too many blobs: have 7, max 6"), "{err}");
+        assert!(matches!(
+            err,
+            BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. })
+                if error.as_any().downcast_ref::<HandlerError>()
+                    == Some(&HandlerError::TooManyBlobs { have: 7, max: 6 })
+        ));
     }
 }

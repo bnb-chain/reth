@@ -717,7 +717,7 @@ async fn go_bsc_differential_prestate_matrix() {
             );
             let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
             let response: Value = serde_json::from_str(&response).unwrap();
-            let actual = if expected[&name].get("error").is_some() {
+            let mut actual = if expected[&name].get("error").is_some() {
                 assert_eq!(response["error"]["code"], -32000, "{name}: {response}");
                 json!({"error":response["error"]["message"]})
             } else if mux {
@@ -725,6 +725,12 @@ async fn go_bsc_differential_prestate_matrix() {
             } else {
                 response["result"].clone()
             };
+            // Match generate.go's exclusion of codeHash from the differential fixtures.
+            if let Some(accounts) = actual.as_object_mut() {
+                for account in accounts.values_mut().filter_map(Value::as_object_mut) {
+                    account.remove("codeHash");
+                }
+            }
             if actual != expected[&name] {
                 mismatches.push(format!("{name}: expected {}, got {actual}", expected[&name]));
             }

@@ -422,7 +422,7 @@ fn calculate_issuance(
 fn total_fees(receipts: &[impl ReceiptResponse]) -> U256 {
     receipts
         .iter()
-        .map(|receipt| U256::from(receipt.gas_used()) * U256::from(receipt.effective_gas_price()))
+        .map(|receipt| U256::from(receipt.gas_used()) * receipt.effective_gas_price())
         .sum()
 }
 
@@ -787,7 +787,7 @@ mod tests {
         let [receipt] = page.receipts.as_slice() else { panic!("expected one receipt") };
         assert_eq!(receipt.receipt.block_hash, Some(first_hash));
         assert_eq!(receipt.receipt.transaction_hash, tx_hash);
-        assert_eq!(receipt.receipt.effective_gas_price, 2);
+        assert_eq!(receipt.receipt.effective_gas_price, U256::from(2));
         assert_eq!(receipt.receipt.gas_used, MIN_TRANSACTION_GAS);
     }
 
@@ -921,14 +921,14 @@ mod tests {
             block_hash: Some(B256::ZERO),
             block_number: Some(0),
             gas_used: 2,
-            effective_gas_price: u128::MAX,
+            effective_gas_price: U256::from(1) << 160,
             blob_gas_used: None,
             blob_gas_price: None,
             from: Address::ZERO,
             to: None,
             contract_address: None,
         };
-        assert_eq!(total_fees(&[receipt.clone(), receipt]), U256::from(u128::MAX) * U256::from(4));
+        assert_eq!(total_fees(&[receipt.clone(), receipt]), U256::from(4) << 160);
     }
 
     #[test]
