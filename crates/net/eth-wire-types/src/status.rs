@@ -29,6 +29,8 @@ pub struct UnifiedStatus {
     pub earliest_block: Option<u64>,
     /// The latest block number this node has (eth/69 only).
     pub latest_block: Option<u64>,
+    /// Session-only opt-out negotiated by a custom handshake. Never encoded in ETH Status.
+    pub disable_tx_broadcast: bool,
 }
 
 impl Default for UnifiedStatus {
@@ -45,6 +47,7 @@ impl Default for UnifiedStatus {
             total_difficulty: Some(U256::from(17_179_869_184u64)),
             earliest_block: Some(0),
             latest_block: Some(0),
+            disable_tx_broadcast: false,
         }
     }
 }
@@ -143,6 +146,7 @@ impl UnifiedStatus {
                 total_difficulty: Some(s.total_difficulty),
                 earliest_block: None,
                 latest_block: None,
+                disable_tx_broadcast: false,
             },
             StatusMessage::Eth69(e) => Self {
                 version: e.version,
@@ -153,6 +157,7 @@ impl UnifiedStatus {
                 total_difficulty: None,
                 earliest_block: Some(e.earliest),
                 latest_block: Some(e.latest),
+                disable_tx_broadcast: false,
             },
         }
     }

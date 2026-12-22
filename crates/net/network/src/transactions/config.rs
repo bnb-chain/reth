@@ -213,6 +213,18 @@ pub trait TransactionPropagationPolicy<N: NetworkPrimitives>:
         true
     }
 
+    /// Select extra full-transaction recipients once per session. These do not consume
+    /// ordinary fanout slots and remain subject to both propagation filters.
+    fn additional_full_peer(&self, _peer_id: &PeerId) -> bool {
+        false
+    }
+
+    /// Optional maximum encoded size of a transaction for ordinary full gossip.
+    /// Larger transactions are announced by hash. Explicit requests are unaffected.
+    fn max_full_transaction_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// A callback on the policy when a new peer session is established.
     fn on_session_established(&mut self, peer: &mut PeerMetadata<N>);
 
