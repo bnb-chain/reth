@@ -850,7 +850,9 @@ where
         propagation_mode: PropagationMode,
     ) -> Option<PropagatedTransactions> {
         let peer = self.peers.get_mut(&peer_id)?;
-        if !self.policies.propagation_policy().can_propagate_proactively(&peer_id, peer) {
+        if peer.disable_tx_broadcast ||
+            !self.policies.propagation_policy().can_propagate_proactively(&peer_id, peer)
+        {
             return None
         }
         trace!(target: "net::tx", ?peer_id, "Propagating transactions to peer");
@@ -945,7 +947,9 @@ where
                 return
             };
 
-            if !self.policies.propagation_policy().can_propagate_proactively(&peer_id, peer) {
+            if peer.disable_tx_broadcast ||
+                !self.policies.propagation_policy().can_propagate_proactively(&peer_id, peer)
+            {
                 return
             }
 
@@ -1003,12 +1007,20 @@ where
     /// Note: EIP-4844 are disallowed from being broadcast in full and are only ever sent as hashes, see also <https://eips.ethereum.org/EIPS/eip-4844#networking>.
     fn propagate_transactions(
         &mut self,
-        to_propagate: Vec<PropagateTransaction>,
+        mut to_propagate: Vec<PropagateTransaction>,
         propagation_mode: PropagationMode,
     ) -> PropagatedTransactions {
         let mut propagated = PropagatedTransactions::default();
         if self.network.tx_gossip_disabled() {
             return propagated
+        }
+
+        if !propagation_mode.is_forced() &&
+            let Some(limit) = self.policies.propagation_policy().max_full_transaction_bytes()
+        {
+            for tx in &mut to_propagate {
+                tx.is_broadcastable_in_full &= tx.propagation_size() <= limit;
+            }
         }
 
         // send full transactions to a set of the connected peers based on the configured mode
@@ -1018,6 +1030,7 @@ where
         let mut num_full_peers = 0;
         for (peer_id, peer) in &mut self.peers {
             if !self.policies.propagation_policy().can_propagate(peer) ||
+                peer.disable_tx_broadcast ||
                 !self.policies.propagation_policy().can_propagate_proactively(peer_id, peer)
             {
                 // skip peers we should not propagate to
@@ -1025,12 +1038,14 @@ where
             }
 
             // determine whether to send full tx objects or hashes.
-            let mut builder = if num_full_peers < max_num_full {
-                num_full_peers += 1;
-                PropagateTransactionsBuilder::full(peer.version, to_propagate.len())
-            } else {
-                PropagateTransactionsBuilder::pooled(peer.version, to_propagate.len())
-            };
+            let default_full = num_full_peers < max_num_full;
+            num_full_peers += usize::from(default_full);
+            let mut builder =
+                if default_full || (!propagation_mode.is_forced() && peer.additional_full) {
+                    PropagateTransactionsBuilder::full(peer.version, to_propagate.len())
+                } else {
+                    PropagateTransactionsBuilder::pooled(peer.version, to_propagate.len())
+                };
 
             // Transactions are optimistically marked as seen by the peer when included in the
             // message, see `PeerMetadata::seen_transactions`.
@@ -1221,13 +1236,15 @@ where
         let SessionInfo { peer_id, client_version, version, .. } = info;
 
         // Insert a new peer into the peerset.
-        let peer = PeerMetadata::<N>::new(
+        let mut peer = PeerMetadata::<N>::new(
             messages,
             version,
             client_version,
             self.config.max_transactions_seen_by_peer_history,
             info.peer_kind,
         );
+        peer.disable_tx_broadcast = info.status.disable_tx_broadcast;
+        peer.additional_full = self.policies.propagation_policy().additional_full_peer(&peer_id);
         let peer = match self.peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
                 entry.insert(peer);
@@ -1248,6 +1265,7 @@ where
 
         // skip peers we should not propagate to
         if !self.policies.propagation_policy().can_propagate(peer) ||
+            peer.disable_tx_broadcast ||
             !self.policies.propagation_policy().can_propagate_proactively(&peer_id, peer)
         {
             return
@@ -2217,6 +2235,10 @@ pub struct PeerMetadata<N: NetworkPrimitives = EthNetworkPrimitives> {
     client_version: Arc<str>,
     /// The kind of peer.
     peer_kind: PeerKind,
+    /// The remote handshake prohibited unsolicited transaction messages.
+    disable_tx_broadcast: bool,
+    /// Additional recipient selected independently of normal fanout.
+    additional_full: bool,
 }
 
 impl<N: NetworkPrimitives> PeerMetadata<N> {
@@ -2239,6 +2261,8 @@ impl<N: NetworkPrimitives> PeerMetadata<N> {
             version,
             client_version,
             peer_kind,
+            disable_tx_broadcast: false,
+            additional_full: false,
         }
     }
 
@@ -3842,6 +3866,129 @@ mod tests {
             !manager.peers[&excluded].seen_transactions.contains(&hash),
             "reconnect checks current policy before startup gossip"
         );
+    }
+
+    #[derive(Debug)]
+    struct StaticFullPeers(Vec<PeerId>);
+
+    impl TransactionPropagationPolicy<EthNetworkPrimitives> for StaticFullPeers {
+        fn can_propagate(&self, _: &mut PeerMetadata) -> bool {
+            true
+        }
+        fn additional_full_peer(&self, id: &PeerId) -> bool {
+            self.0.contains(id)
+        }
+        fn max_full_transaction_bytes(&self) -> Option<usize> {
+            Some(4096)
+        }
+        fn on_session_established(&mut self, _: &mut PeerMetadata) {}
+        fn on_session_closed(&mut self, _: &mut PeerMetadata) {}
+    }
+
+    #[tokio::test]
+    async fn fullnode_static_targets_preserve_fanout_and_remote_preference() {
+        let (mut manager, network) = new_eth_tx_manager_with_propagation(true).await;
+        network.handle().update_sync_state(SyncState::Idle);
+        let (sender, _rx) = mpsc::channel(16);
+        let connect = |id, disabled| {
+            let mut info = SessionInfo {
+                peer_id: id,
+                remote_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+                client_version: Arc::from(""),
+                capabilities: Arc::new(vec![].into()),
+                status: Arc::default(),
+                version: EthVersion::Eth68,
+                peer_kind: PeerKind::Basic,
+            };
+            Arc::make_mut(&mut info.status).disable_tx_broadcast = disabled;
+            (info, PeerRequestSender::new(id, sender.clone()))
+        };
+        for i in 1..=9 {
+            let (info, messages) = connect(PeerId::repeat_byte(i), false);
+            manager.handle_peer_session(info, messages);
+        }
+        // Preserve the manager's own iteration order to fix the three default recipients.
+        let ids: Vec<_> = manager.peers.keys().copied().collect();
+        manager.policies = NetworkPolicies::new(
+            StaticFullPeers(vec![ids[0], ids[4], ids[8]]),
+            StrictEthAnnouncementFilter::default(),
+        );
+        for id in &ids {
+            let (info, messages) = connect(*id, *id == ids[8]);
+            manager.handle_peer_session(info, messages);
+        }
+        let mut tx_gen = TransactionGenerator::new(rand::rng());
+        for (mode, normal) in [
+            (TransactionPropagationMode::Sqrt, 3),
+            (TransactionPropagationMode::All, 8),
+            (TransactionPropagationMode::Max(1), 1),
+        ] {
+            manager.config.propagation_mode = mode;
+            for legacy in [false, true] {
+                for size in [4095, 4096, 4097] {
+                    // Generate signed transactions at the wire boundary. Signature RLP lengths
+                    // can vary, so adjust the input against the actual cached pool length.
+                    let mut payload = size - 128;
+                    let item = (0..32)
+                        .find_map(|_| {
+                            let builder = tx_gen.transaction().input(vec![1; payload]);
+                            let tx =
+                                if legacy { builder.into_legacy() } else { builder.into_eip1559() };
+                            let tx = EthPooledTransaction::try_from_consensus(
+                                tx.try_into_recovered().unwrap(),
+                            )
+                            .unwrap();
+                            let item =
+                                PropagateTransaction::pool_tx(valid_eth_pool_transaction(tx));
+                            payload = payload + size - item.propagation_size();
+                            (item.propagation_size() == size).then_some(item)
+                        })
+                        .expect("encoded transaction at boundary");
+                    let hash = *item.tx_hash();
+                    let sent = manager.propagate_transactions(
+                        vec![item.clone(), item.clone()],
+                        PropagationMode::Basic,
+                    );
+                    let kinds = sent.get(&hash).unwrap();
+                    assert_eq!(kinds.len(), 8);
+                    for (i, id) in ids.iter().take(8).enumerate() {
+                        let expected = if size <= 4096 && (i < normal || i == 4) {
+                            PropagateKind::Full(*id)
+                        } else {
+                            PropagateKind::Hash(*id)
+                        };
+                        assert!(kinds.contains(&expected));
+                    }
+                    assert!(manager
+                        .propagate_transactions(vec![item], PropagationMode::Basic)
+                        .get(&hash)
+                        .is_none());
+                }
+            }
+        }
+        let tx = gen_eip1559_pooled_with_nonce(&mut tx_gen, 0);
+        let hash = *tx.hash();
+        manager.pool.add_transaction(TransactionOrigin::External, tx).await.unwrap();
+        let remote = ids[8];
+        for disabled in [true, false] {
+            let (info, messages) = connect(remote, disabled);
+            manager.handle_peer_session(info, messages);
+            assert_eq!(manager.peers[&remote].seen_transactions.contains(&hash), !disabled);
+            if disabled {
+                manager.propagate_hashes_to(vec![hash], remote, PropagationMode::Forced);
+                assert!(!manager.peers[&remote].seen_transactions.contains(&hash));
+                assert!(manager
+                    .propagate_full_transactions_to_peer(
+                        vec![hash],
+                        remote,
+                        PropagationMode::Forced
+                    )
+                    .is_none());
+                let (tx, rx) = oneshot::channel();
+                manager.on_get_pooled_transactions(remote, GetPooledTransactions(vec![hash]), tx);
+                assert_eq!(*rx.await.unwrap().unwrap().0[0].tx_hash(), hash);
+            }
+        }
     }
 
     #[tokio::test]
