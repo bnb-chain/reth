@@ -40,6 +40,7 @@ itertools.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+reth-ethereum-primitives.workspace = true
 # reth
 reth-stages = { workspace = true, features = ["test-utils"] }
 reth-primitives-traits = { workspace = true, features = ["arbitrary"] }

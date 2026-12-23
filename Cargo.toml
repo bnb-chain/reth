@@ -447,12 +447,11 @@ reth-trie-common = { path = "crates/trie/common", default-features = false }
 reth-trie-db = { path = "crates/trie/db" }
 reth-trie-parallel = { path = "crates/trie/parallel" }
 reth-trie-sparse = { path = "crates/trie/sparse", default-features = false }
-reth-zstd-compressors = { version = "0.9.0", default-features = false }
 
 # evm2
-evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "765f38dc20f03e098a1b6ba53ea2f535c30a5656", default-features = false }
-evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "765f38dc20f03e098a1b6ba53ea2f535c30a5656", default-features = false }
-evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "765f38dc20f03e098a1b6ba53ea2f535c30a5656", default-features = false }
+evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "ae07d2526843b61fb03ff4a3944d4f88086f282c", default-features = false }
+evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "ae07d2526843b61fb03ff4a3944d4f88086f282c", default-features = false }
+evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "ae07d2526843b61fb03ff4a3944d4f88086f282c", default-features = false }
 
 # eth
 alloy-dyn-abi = "1.8.1"
@@ -705,11 +704,11 @@ reth-metrics = { path = "crates/metrics" }
 
 # Preserve BSC header total difficulty and sealed-header replacement with reth-core 0.9.0.
 [patch.crates-io]
-reth-rpc-traits = { git = "https://github.com/bnb-chain/reth-core", rev = "a2b379d2d669da5cacc8a0c09f5b456acb003abc" }
-reth-primitives-traits = { git = "https://github.com/bnb-chain/reth-core", rev = "a2b379d2d669da5cacc8a0c09f5b456acb003abc" }
-reth-codecs = { git = "https://github.com/bnb-chain/reth-core", rev = "a2b379d2d669da5cacc8a0c09f5b456acb003abc" }
-reth-codecs-derive = { git = "https://github.com/bnb-chain/reth-core", rev = "a2b379d2d669da5cacc8a0c09f5b456acb003abc" }
-reth-zstd-compressors = { git = "https://github.com/bnb-chain/reth-core", rev = "a2b379d2d669da5cacc8a0c09f5b456acb003abc" }
+reth-rpc-traits = { git = "https://github.com/bnb-chain/reth-core", rev = "6ad994c01e0f7b69dae47efc620be07edf5657cb" }
+reth-primitives-traits = { git = "https://github.com/bnb-chain/reth-core", rev = "6ad994c01e0f7b69dae47efc620be07edf5657cb" }
+reth-codecs = { git = "https://github.com/bnb-chain/reth-core", rev = "6ad994c01e0f7b69dae47efc620be07edf5657cb" }
+reth-codecs-derive = { git = "https://github.com/bnb-chain/reth-core", rev = "6ad994c01e0f7b69dae47efc620be07edf5657cb" }
+reth-zstd-compressors = { git = "https://github.com/bnb-chain/reth-core", rev = "6ad994c01e0f7b69dae47efc620be07edf5657cb" }
 
 alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }
 alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "c0455bf16389f50c80c8e48e381cc19476c150f5" }

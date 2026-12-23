@@ -491,7 +491,9 @@ mod tests {
     };
     use reth_chain_state::ExecutedBlock;
     use reth_chainspec::{ChainInfo, MAINNET, MIN_TRANSACTION_GAS};
-    use reth_ethereum_primitives::{Block, Receipt, TransactionSigned};
+    use reth_ethereum_primitives::{
+        calculate_receipt_root_no_memo, Block, Receipt, TransactionSigned, TxType,
+    };
     use reth_evm::{ConfigureEvm, Evm};
     use reth_evm_ethereum::{EthEvmConfig, EthEvmEnv};
     use reth_network_api::noop::NoopNetwork;
@@ -731,13 +733,12 @@ mod tests {
             Signature::test_signature(),
         );
         let transactions = vec![tx];
-        let receipt =
-            Receipt { success: true, cumulative_gas_used: gas_used, ..Default::default() };
+        let receipt = Receipt::standard(TxType::Legacy, true, gas_used, vec![]);
         let header = Header {
             number,
             parent_hash,
             transactions_root: calculate_transaction_root(&transactions),
-            receipts_root: Receipt::calculate_receipt_root_no_memo(std::slice::from_ref(&receipt)),
+            receipts_root: calculate_receipt_root_no_memo(std::slice::from_ref(&receipt)),
             gas_used,
             gas_limit: 30_000_000,
             timestamp: number * 12,
