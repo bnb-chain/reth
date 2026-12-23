@@ -842,6 +842,18 @@ mod tests {
     }
 
     #[test]
+    fn slim_receipt_cannot_reconstruct_a_frame_payload() {
+        let slim = SlimReceipt {
+            tx_type: TxType::Eip8141,
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: 21_000,
+            logs: vec![],
+        };
+        let err = ReceiptEnvelope::try_from(slim).unwrap_err();
+        assert_eq!(err.to_string(), "EIP-8141 receipts require a FrameReceiptPayload");
+    }
+
+    #[test]
     fn test_accumulator_from_header_records_known_vectors() {
         // Known-answer vectors computed from the SSZ spec:
         //   hash_tree_root(List[HeaderRecord, 8192])
