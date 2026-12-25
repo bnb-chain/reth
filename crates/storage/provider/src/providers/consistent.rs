@@ -80,6 +80,17 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         Ok(Self { storage_provider, head_block, canonical_in_memory_state: state })
     }
 
+    /// Resolves the target on the captured chain even if persistence has since removed it.
+    pub(crate) fn in_memory_state(
+        &self,
+        id: BlockHashOrNumber,
+    ) -> Option<Arc<BlockState<N::Primitives>>> {
+        self.head_block
+            .clone()?
+            .iter()
+            .find(|state| state.block_ref().recovered_block().num_hash().matches_block_or_num(&id))
+    }
+
     /// Consumes this consistent view and returns its database provider snapshot.
     pub(crate) fn into_database_provider(
         self,
