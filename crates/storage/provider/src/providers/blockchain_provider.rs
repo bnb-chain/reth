@@ -164,6 +164,31 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
         Ok(Box::new(state_provider_factory.database_provider_ro()?))
     }
 
+    /// Bind the history reader before pruning can remove blocks missing from its DB snapshot.
+    fn history_state(&self, id: BlockHashOrNumber) -> ProviderResult<StateProviderBox> {
+        let view = self.database.overlay_manager().open_read_view_with(|manager| {
+            let provider = self.consistent_provider()?;
+            let state = provider.in_memory_state(id);
+            let db = provider.into_database_provider();
+            let builder = if let Some(state) = state {
+                manager.overlay_builder_for_state(state)
+            } else {
+                let hash = match id {
+                    BlockHashOrNumber::Number(number) => db
+                        .block_hash(number)?
+                        .ok_or_else(|| ProviderError::HeaderNotFound(number.into()))?,
+                    BlockHashOrNumber::Hash(hash) => {
+                        db.block_number(hash)?.ok_or(ProviderError::BlockHashNotFound(hash))?;
+                        hash
+                    }
+                };
+                manager.overlay_builder(hash)
+            };
+            Ok((db, builder))
+        })?;
+        Ok(Box::new(OverlayStateProvider::new(view.provider, view.builder)))
+    }
+
     /// Returns a historical state provider using an existing database snapshot.
     pub fn state_provider_from_database(
         &self,
@@ -810,33 +835,24 @@ impl<N: ProviderNodeTypes> StateProviderFactory for BlockchainProvider<N> {
         block_number: BlockNumber,
     ) -> ProviderResult<StateProviderBox> {
         trace!(target: "providers::blockchain", ?block_number, "Getting history by block number");
-        let provider = self.consistent_provider()?;
-        let hash = provider
-            .block_hash(block_number)?
-            .ok_or_else(|| ProviderError::HeaderNotFound(block_number.into()))?;
-        Ok(self.state_provider_from_database(provider.into_database_provider(), hash))
+        self.history_state(block_number.into())
     }
 
     fn history_by_block_hash(&self, block_hash: BlockHash) -> ProviderResult<StateProviderBox> {
         trace!(target: "providers::blockchain", ?block_hash, "Getting history by block hash");
-        let provider = self.consistent_provider()?;
-        provider.block_number(block_hash)?.ok_or(ProviderError::BlockHashNotFound(block_hash))?;
-        Ok(self.state_provider_from_database(provider.into_database_provider(), block_hash))
+        self.history_state(block_hash.into())
     }
 
     fn state_by_block_hash(&self, hash: BlockHash) -> ProviderResult<StateProviderBox> {
         trace!(target: "providers::blockchain", ?hash, "Getting state by block hash");
         if let Some(state) = self.canonical_in_memory_state.state_by_hash(hash) {
-            self.state_provider_for_state(state)
-        } else if let Ok(state) = self.history_by_block_hash(hash) {
-            // This could be tracked by a historical block
-            Ok(state)
-        } else if let Ok(Some(pending)) = self.pending_state_by_hash(hash) {
-            // .. or this could be the pending state
-            Ok(pending)
-        } else {
-            // if we couldn't find it anywhere, then we should return an error
-            Err(ProviderError::StateForHashNotFound(hash))
+            return self.state_provider_for_state(state)
+        }
+        match self.history_by_block_hash(hash) {
+            Err(ProviderError::BlockHashNotFound(missing)) if missing == hash => {
+                self.pending_state_by_hash(hash)?.ok_or(ProviderError::StateForHashNotFound(hash))
+            }
+            result => result,
         }
     }
 
@@ -1120,7 +1136,9 @@ mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
         ops::{Bound, Range, RangeBounds},
-        sync::Arc,
+        sync::{mpsc, Arc},
+        thread,
+        time::Duration,
     };
 
     #[test]
@@ -3078,6 +3096,54 @@ mod tests {
     }
 
     #[test]
+    fn history_first_read_does_not_race_source_pruning() -> eyre::Result<()> {
+        let provider = BlockchainProvider::new(test_provider_factory_with_genesis()?)?;
+        let genesis = provider.canonical_in_memory_state.get_canonical_head();
+        let by_hash = provider.state_by_block_id(genesis.hash().into())?;
+        let by_number = provider.history_by_block_number(genesis.number)?;
+        let manager = provider.database.overlay_manager();
+        let (locked, ready) = mpsc::channel();
+        let (release, done) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+
+        // remove_blocks consumes the iterator under the write gate. Hold it across the
+        // first account and storage reads, after both providers have been returned.
+        thread::scope(|scope| -> eyre::Result<()> {
+            scope.spawn(move || {
+                manager.remove_blocks(std::iter::once_with(|| {
+                    locked.send(()).unwrap();
+                    done.recv_timeout(timeout).unwrap();
+                    B256::ZERO
+                }));
+            });
+            ready.recv_timeout(timeout)?;
+            let account = by_hash.basic_account(&Address::ZERO);
+            let storage = by_number.storage(Address::ZERO, B256::ZERO);
+            release.send(())?;
+            assert_eq!(account?, None);
+            assert_eq!(storage?, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn history_binding_error_is_not_a_pending_lookup() -> eyre::Result<()> {
+        let factory = test_provider_factory_with_genesis()?;
+        let provider = BlockchainProvider::new(factory.clone())?;
+        let genesis = provider.canonical_in_memory_state.get_canonical_head();
+        let writer = factory.provider_rw()?;
+        writer.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
+        writer.commit()?;
+
+        // The target exists but the snapshot's Finish header is missing.
+        assert!(matches!(
+            provider.state_by_block_hash(genesis.hash()),
+            Err(ProviderError::HeaderNotFound(id)) if id == 1.into()
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn state_range_provider_account_range_is_sorted_and_bounded() -> eyre::Result<()> {
         let factory = test_provider_factory_with_genesis()?;
         let provider_rw = factory.provider_rw()?;
@@ -3448,11 +3514,20 @@ mod tests {
         )
         .database_provider_ro()?;
 
-        for state in [
-            Box::new(rebuilt_from_hash) as StateProviderBox,
-            provider.latest()?,
-            provider.state_by_block_hash(block_hash)?,
-        ] {
+        // History must use the captured canonical chain even if the live overlay index
+        // no longer contains this block. Remove the canonical entry before the first read.
+        provider.database.overlay_manager().remove_blocks([block_hash]);
+        let by_hash = provider.history_by_block_hash(block_hash)?;
+        let by_number = provider.history_by_block_number(genesis.number + 1)?;
+        let latest = provider.latest()?;
+        let canonical = provider.state_by_block_hash(block_hash)?;
+        provider
+            .canonical_in_memory_state
+            .remove_persisted_blocks(BlockNumHash::new(genesis.number + 1, block_hash));
+
+        for state in
+            [Box::new(rebuilt_from_hash) as StateProviderBox, latest, canonical, by_hash, by_number]
+        {
             assert_eq!(state.basic_account(&address)?, Some(account.clone()));
             assert_eq!(state.storage(address, slot_key)?, Some(value));
         }
