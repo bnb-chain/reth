@@ -401,13 +401,7 @@ where
                 None => {
                     // Split the existing root child from the new child by their common prefix.
                     debug_assert_eq!(self.child_stack.len(), 1);
-                    debug_assert!(!self
-                        .child_stack
-                        .last()
-                        .expect("already checked for emptiness")
-                        .short_key()
-                        .is_empty());
-                    self.push_new_branch(path)
+                    self.push_new_branch(path)?
                 }
                 Some(state_mask) => {
                     // Find the number of nibbles shared by the current branch and the new child.
@@ -420,11 +414,20 @@ where
                         continue
                     }
 
+                    if common_prefix_len == path.len() {
+                        let msg = format!(
+                            "child path equals active branch path: branch_path={:?}, child_path={path:?}",
+                            self.branch_path,
+                        );
+                        error!(target: TRACE_TARGET, "{msg}");
+                        return Err(StateProofError::TrieInconsistency(msg))
+                    }
+
                     // If this nibble is already occupied, split the existing child from the new
                     // child. Otherwise the new child can be inserted directly into this branch.
                     let nibble = path.get_unchecked(common_prefix_len);
                     if state_mask.is_bit_set(nibble) {
-                        self.push_new_branch(path)
+                        self.push_new_branch(path)?
                     } else {
                         (nibble, trim_nibbles_prefix(&path, common_prefix_len + 1))
                     }
@@ -457,7 +460,13 @@ where
     ///
     /// Returns the nibble of the branch's `state_mask` which should be set for the new child, and
     /// the short key that child should use.
-    fn push_new_branch(&mut self, new_child_path: Nibbles) -> (u8, Nibbles) {
+    ///
+    /// Returns a trie inconsistency error if one child contains the other's path, since neither
+    /// child has a distinct nibble on which to split.
+    fn push_new_branch(
+        &mut self,
+        new_child_path: Nibbles,
+    ) -> Result<(u8, Nibbles), StateProofError> {
         // Get the full path to the root of the existing child. The trie root is used when there is
         // no parent branch.
         let first_child_path = self
@@ -472,11 +481,19 @@ where
             .last()
             .expect("push_new_branch can't be called with empty child_stack")
             .short_key();
-        debug_assert!(!first_child_short_key.is_empty());
-
         // Their shared prefix becomes the new branch's extension. The first differing nibble from
         // each key becomes that child's position in the branch.
         let common_prefix_len = first_child_short_key.common_prefix_length(&new_child_short_key);
+        if common_prefix_len == first_child_short_key.len() ||
+            common_prefix_len == new_child_short_key.len()
+        {
+            let msg = format!(
+                "cannot split overlapping proof children: branch_path={:?}, first_child_path={first_child_path:?}, first_child_short_key={first_child_short_key:?}, new_child_path={new_child_path:?}",
+                self.branch_path,
+            );
+            error!(target: TRACE_TARGET, "{msg}");
+            return Err(StateProofError::TrieInconsistency(msg))
+        }
         let first_child_nibble = first_child_short_key.get_unchecked(common_prefix_len);
         let new_child_nibble = new_child_short_key.get_unchecked(common_prefix_len);
 
@@ -512,7 +529,7 @@ where
             "Pushed new branch",
         );
 
-        (new_child_nibble, new_child_short_key)
+        Ok((new_child_nibble, new_child_short_key))
     }
 
     /// Pops the top branch off of the `branch_stack`, hashes its children on the `child_stack`, and
@@ -1341,7 +1358,7 @@ where
 
         // A full-trie calculation always retains a root, using an empty root when traversal
         // produced no root node.
-        let Some(parent_prefix) = sub_trie_targets.parent_prefix else {
+        if sub_trie_targets.parent_prefix.is_none() {
             let mut root_node = if let Some(root_node) = root_node {
                 self.rlp_encode_buf.clear();
                 root_node.into_proof_trie_node(Nibbles::new(), &mut self.rlp_encode_buf)?
@@ -1363,38 +1380,19 @@ where
         let Some(mut root_node) = root_node else { return Ok(()) };
 
         let root_full_path = *root_node.short_key();
+        let child_path = sub_trie_targets.lower_bound;
 
-        // An exact match reconstructed the already-revealed parent; its targeted children were
-        // retained while that parent branch was popped.
-        if root_full_path == parent_prefix {
-            return Ok(())
-        }
-
-        // At this point we have a "root" node which the calculator has based at 0x (empty path),
-        // but the subtrie targets indicate that there is a known parent branch at parent_prefix
-        // which this root should be rebased onto.
-
-        // The local root of a partial calculation must be at or below its known parent.
-        if !root_full_path.starts_with(&parent_prefix) {
+        // A partial calculation traverses only one child of the known parent.
+        if !root_full_path.starts_with(&child_path) {
             return Err(StateProofError::TrieInconsistency(format!(
-                "local root path {root_full_path:?} does not start with parent prefix \
-                 {parent_prefix:?}",
+                "local root path {root_full_path:?} does not start with child path \
+                 {child_path:?}",
             )))
         }
 
         // Keep the parent branch's child nibble in the proof path so the local root attaches
         // directly below that parent.
-        let child_path_len = parent_prefix.len() + 1;
-        let child_path = root_full_path.slice_unchecked(0, child_path_len);
-
-        // It's possible that the local root lies on a child which is not targeted.
-        if !sub_trie_targets
-            .targets
-            .iter()
-            .any(|target| target.key_nibbles.starts_with(&child_path))
-        {
-            return Ok(())
-        }
+        let child_path_len = child_path.len();
 
         // Retain the requested child with only the path below its parent edge in the short key.
         root_node.trim_short_key_prefix(child_path_len);
@@ -1434,7 +1432,7 @@ where
         let mut hashed_cursor_state = HashedCursorState::unseeked();
         let mut previous_traversal_bounds: Option<(Nibbles, Option<Nibbles>)> = None;
 
-        // Divide targets into bounded ranges, each corresponding to the direct children of one
+        // Divide targets into bounded ranges, each corresponding to one direct child of an
         // already-revealed parent, and handle all proofs within that range.
         for sub_trie_targets in iter_sub_trie_targets(targets) {
             let traversal_lower_bound = sub_trie_targets.lower_bound;
@@ -2461,7 +2459,7 @@ mod tests {
     }
 
     #[test]
-    fn test_discards_reconstructed_known_parent_branch() {
+    fn test_known_parent_retains_child() {
         let slot_a = B256::right_padding_from(&[0xae, 0xd2]);
         let slot_b = B256::right_padding_from(&[0xae, 0xd4]);
         let slot_nibbles = Nibbles::unpack(slot_a);
@@ -2495,7 +2493,7 @@ mod tests {
     }
 
     #[test]
-    fn test_known_parent_sibling_span_retains_only_target_children() {
+    fn test_known_parent_separate_child_ranges() {
         let stored_slot_a = B256::right_padding_from(&[0xea, 0x53]);
         let stored_slot_b = B256::right_padding_from(&[0xeb, 0x53]);
         let stored_slot_c = B256::right_padding_from(&[0xec, 0x53]);
@@ -3075,6 +3073,41 @@ mod tests {
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
             "a dirty prefix must not omit a clean sibling after collapsing a cached branch",
+        );
+    }
+
+    #[test]
+    fn test_overlapping_proof_children_return_inconsistency() {
+        let harness = TrieTestHarness::new(BTreeMap::new());
+        let trie_cursor =
+            harness.trie_cursor_factory().storage_trie_cursor(harness.hashed_address()).unwrap();
+        let hashed_cursor = harness
+            .hashed_cursor_factory()
+            .hashed_storage_cursor(harness.hashed_address())
+            .unwrap();
+        let mut calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
+        calculator.branch_path = Nibbles::from_nibbles([1]);
+        calculator
+            .branch_stack
+            .push(ProofTrieBranch { ext_len: 1, state_mask: TrieMask::from_nibble(0) });
+        calculator.child_stack.push(ProofTrieBranchChild::RlpNode {
+            node: RlpNode::word_rlp(&B256::ZERO),
+            short_key: Nibbles::new(),
+            hash_mask_bit: false,
+            tree_mask_bit: false,
+        });
+
+        let path = Nibbles::from_nibbles([1, 0, 2]);
+        let child = ProofTrieBranchChild::RlpNode {
+            node: RlpNode::word_rlp(&B256::ZERO),
+            short_key: path,
+            hash_mask_bit: false,
+            tree_mask_bit: false,
+        };
+        let err = calculator.push_child(&mut None, child).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "trie inconsistency: cannot split overlapping proof children: branch_path=Nibbles(0x1), first_child_path=Nibbles(0x10), first_child_short_key=Nibbles(0x), new_child_path=Nibbles(0x102)"
         );
     }
 
