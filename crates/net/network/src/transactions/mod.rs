@@ -3917,7 +3917,11 @@ mod tests {
             let (info, messages) = connect(*id, *id == ids[8]);
             manager.handle_peer_session(info, messages);
         }
-        let mut tx_gen = TransactionGenerator::new(rand::rng());
+        let mut tx_gen = TransactionGenerator::with_num_signers(rand::rng(), 0);
+        tx_gen.push_signer(B256::repeat_byte(1));
+        // All modes share peer history. Give each signed candidate a fresh nonce so only
+        // the intentional duplicate below exercises hash deduplication.
+        let mut nonce = 0;
         for (mode, normal) in [
             (TransactionPropagationMode::Sqrt, 3),
             (TransactionPropagationMode::All, 8),
@@ -3931,7 +3935,8 @@ mod tests {
                     let mut payload = size - 128;
                     let item = (0..32)
                         .find_map(|_| {
-                            let builder = tx_gen.transaction().input(vec![1; payload]);
+                            nonce += 1;
+                            let builder = tx_gen.transaction().nonce(nonce).input(vec![1; payload]);
                             let tx =
                                 if legacy { builder.into_legacy() } else { builder.into_eip1559() };
                             let tx = EthPooledTransaction::try_from_consensus(
