@@ -65,14 +65,14 @@ where
         ret(level = "trace")
     )]
     fn prune(&self, provider: &Provider, input: PruneInput) -> Result<SegmentOutput, PrunerError> {
-        let storage_v2 = provider.cached_storage_settings().storage_v2;
+        let settings = provider.cached_storage_settings();
 
         // Delete the changeset jars of earlier runs here, not at the end of the run that pruned
         // their history shards. The previous checkpoint comes from committed state, so those
         // shards are pruned durably. A missing jar reads as empty blocks, so a jar deleted before
         // the checkpoint commit would leave its shards unpruned. Each run also retries the jars
         // that an interrupted deletion left.
-        if storage_v2 {
+        if settings.storage_v2 {
             provider.static_file_provider().delete_segment_below_block(
                 StaticFileSegment::StorageChangeSets,
                 input.get_start_next_block_range(),
@@ -88,8 +88,24 @@ where
         };
         let range_end = *range.end();
 
-        // Check where storage history indices are stored
-        if storage_v2 {
+        if settings.storage_v2 {
+            // Disabling new index writes does not remove shards from an existing datadir.
+            if settings.no_history_indices &&
+                provider
+                    .rocksdb_provider()
+                    .raw_iter::<tables::StoragesHistory>()?
+                    .next()
+                    .transpose()?
+                    .is_none()
+            {
+                return Ok(SegmentOutput {
+                    checkpoint: Some(SegmentOutputCheckpoint {
+                        block_number: Some(range_end),
+                        tx_number: None,
+                    }),
+                    ..SegmentOutput::done()
+                })
+            }
             return self.prune_rocksdb(provider, input, range, range_end);
         }
 
@@ -864,6 +880,10 @@ mod tests {
         assert_eq!(lowest_jar_end(), Some(first_jar_end));
         assert_eq!(shard_blocks(), [first_jar_end, first_jar_end + 1]);
 
+        db.factory.set_storage_settings_cache(StorageSettings {
+            no_history_indices: true,
+            ..StorageSettings::v2()
+        });
         let provider = db.factory.database_provider_rw().unwrap();
         let result = segment.prune(&provider, input(first_jar_end - 1)).unwrap();
         assert!(result.progress.is_finished());
@@ -880,6 +900,36 @@ mod tests {
 
         assert_eq!(lowest_jar_end(), Some(first_jar_end + 1));
         assert_eq!(shard_blocks(), [first_jar_end + 1]);
+    }
+
+    #[test]
+    fn disabled_empty_indices_skip_the_changeset_walk() {
+        use crate::segments::AccountHistory;
+
+        let db = TestStageDB::default();
+        let change = (Default::default(), Default::default(), vec![Default::default()]);
+        db.insert_changesets_to_static_files(vec![vec![change]; 2], None).unwrap();
+        let input = || PruneInput {
+            previous_checkpoint: None,
+            to_block: 1,
+            limiter: PruneLimiter::default().set_deleted_entries_limit(1),
+        };
+
+        for (disabled, scanned, checkpoint) in [(false, 1, 0), (true, 0, 1)] {
+            db.factory.set_storage_settings_cache(StorageSettings {
+                no_history_indices: disabled,
+                ..StorageSettings::v2_with_plain_state()
+            });
+            let provider = db.factory.database_provider_rw().unwrap();
+            for result in [
+                AccountHistory::new(PruneMode::Full).prune(&provider, input()).unwrap(),
+                StorageHistory::new(PruneMode::Full).prune(&provider, input()).unwrap(),
+            ] {
+                assert_eq!(result.progress.is_finished(), disabled);
+                assert_eq!(result.pruned, scanned);
+                assert_eq!(result.checkpoint.unwrap().block_number, Some(checkpoint));
+            }
+        }
     }
 
     /// A block holding at least a whole run's budget of changesets must not stall pruning: the

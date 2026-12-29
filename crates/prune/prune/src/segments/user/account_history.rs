@@ -64,14 +64,14 @@ where
         ret(level = "trace")
     )]
     fn prune(&self, provider: &Provider, input: PruneInput) -> Result<SegmentOutput, PrunerError> {
-        let storage_v2 = provider.cached_storage_settings().storage_v2;
+        let settings = provider.cached_storage_settings();
 
         // Delete the changeset jars of earlier runs here, not at the end of the run that pruned
         // their history shards. The previous checkpoint comes from committed state, so those
         // shards are pruned durably. A missing jar reads as empty blocks, so a jar deleted before
         // the checkpoint commit would leave its shards unpruned. Each run also retries the jars
         // that an interrupted deletion left.
-        if storage_v2 {
+        if settings.storage_v2 {
             provider.static_file_provider().delete_segment_below_block(
                 StaticFileSegment::AccountChangeSets,
                 input.get_start_next_block_range(),
@@ -87,8 +87,24 @@ where
         };
         let range_end = *range.end();
 
-        // Check where account history indices are stored
-        if storage_v2 {
+        if settings.storage_v2 {
+            // Disabling new index writes does not remove shards from an existing datadir.
+            if settings.no_history_indices &&
+                provider
+                    .rocksdb_provider()
+                    .raw_iter::<tables::AccountsHistory>()?
+                    .next()
+                    .transpose()?
+                    .is_none()
+            {
+                return Ok(SegmentOutput {
+                    checkpoint: Some(SegmentOutputCheckpoint {
+                        block_number: Some(range_end),
+                        tx_number: None,
+                    }),
+                    ..SegmentOutput::done()
+                })
+            }
             return self.prune_rocksdb(provider, input, range, range_end);
         }
 
@@ -696,6 +712,10 @@ mod tests {
         assert_eq!(static_file_provider.account_block_changeset(first_jar_end).unwrap(), [change]);
         assert_eq!(shard_blocks(), [first_jar_end, first_jar_end + 1]);
 
+        db.factory.set_storage_settings_cache(StorageSettings {
+            no_history_indices: true,
+            ..StorageSettings::v2()
+        });
         let provider = db.factory.database_provider_rw().unwrap();
         let result = segment.prune(&provider, input(first_jar_end - 1)).unwrap();
         assert!(result.progress.is_finished());
