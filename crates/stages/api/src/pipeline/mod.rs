@@ -167,6 +167,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// Runs a single pass. Sync requests share recovery, the local floor and completion checks.
     /// Explicit unwinds are reserved for maintenance, never for a remote sync target.
     pub fn run_backfill(mut self, request: Option<BackfillRequest>) -> PipelineFut<N> {
+        self.progress.attachment_from = None;
         let _ = self.register_metrics();
         Box::pin(async move {
             // NOTE: the tip should only be None if we are in continuous sync mode.
@@ -507,6 +508,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                         if let Some(run) = &mut self.guard {
                             run.check(&provider_rw)?;
                             run.write(&provider_rw, stage_id, checkpoint.block_number)?;
+                        } else if stage_id == StageId::Headers {
+                            // A maintenance unwind supersedes the interrupted run. Retire its
+                            // journal in the same transaction as the new header checkpoint.
+                            guard::clear_journal(&provider_rw)?;
                         }
                         provider_rw.commit()?;
 

@@ -38,6 +38,11 @@ impl BackfillRequest {
 const JOURNAL: &str = "stages.guarded_run.v1";
 const CORRUPT: PipelineError = PipelineError::GuardRecoveryRequired("inconsistent guarded journal");
 
+pub(super) fn clear_journal(db: &impl MetadataWriter) -> Result<(), PipelineError> {
+    db.delete_metadata(JOURNAL)?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Direction {
     Execute,
@@ -139,7 +144,7 @@ impl Run {
                 if height != self.end.number {
                     return Err(CORRUPT);
                 }
-                db.delete_metadata(JOURNAL)?;
+                clear_journal(db)?;
             }
             (Direction::Unwind, _) => db.write_metadata(JOURNAL, self.record())?,
             _ => {}
