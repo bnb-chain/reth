@@ -25,10 +25,16 @@ use reth_stages_api::{
     StageCheckpoint, StageError, StageId, UnwindInput, UnwindOutput,
 };
 use reth_static_file_types::StaticFileSegment;
-use std::task::{ready, Context, Poll};
+use std::{
+    task::{ready, Context, Poll},
+    time::Duration,
+};
 
 use tokio::sync::watch;
 use tracing::*;
+
+/// Maximum time between non-empty batches while verifying header samples.
+const GUARDED_HEADER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The headers stage.
 ///
@@ -205,14 +211,15 @@ where
     }
 
     fn bind_headers(&mut self, samples: &[reth_stages_api::BlockNumHash]) -> bool {
-        if self.idle.is_some() {
+        // Neither buffered batches nor a ready ETL buffer may cross a sample boundary.
+        if self.idle.is_some() || !samples.is_empty() {
             self.downloader.discard_pending();
             self.clear_etl_state();
         }
         self.samples.clear();
         self.samples.extend_from_slice(samples);
         self.idle = (!samples.is_empty())
-            .then(|| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(120))));
+            .then(|| Box::pin(tokio::time::sleep(GUARDED_HEADER_IDLE_TIMEOUT)));
         true
     }
 
@@ -271,9 +278,9 @@ where
                     if let Some(timer) = &mut self.idle &&
                         !headers.is_empty()
                     {
-                        timer.as_mut().reset(
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(120),
-                        );
+                        timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + GUARDED_HEADER_IDLE_TIMEOUT);
                     }
                     for header in headers {
                         let header_number = header.number();
@@ -320,6 +327,10 @@ where
     /// Download the headers in reverse order (falling block numbers)
     /// starting from the tip of the chain
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
+        // A closed gap or a ready ETL buffer can skip the download loop.
+        if let Some(sample) = self.samples.last() {
+            return Err(StageError::HeaderMismatch(sample.number))
+        }
         let current_checkpoint = input.checkpoint();
 
         if self.sync_gap.take().ok_or(StageError::MissingSyncGap)?.is_closed() {
@@ -438,8 +449,11 @@ mod tests {
     };
     use alloy_primitives::B256;
     use assert_matches::assert_matches;
-    use reth_provider::{test_utils::insert_headers, ProviderFactory, StaticFileProviderFactory};
-    use reth_stages_api::StageUnitCheckpoint;
+    use reth_provider::{
+        test_utils::{insert_headers, MockNodeTypesWithDB},
+        DatabaseProviderFactory, ProviderFactory, StaticFileProviderFactory,
+    };
+    use reth_stages_api::{BlockNumHash, StageExt, StageUnitCheckpoint};
     use reth_testing_utils::generators::{self, random_header, random_header_range};
     use std::sync::Arc;
     use test_runner::HeadersTestRunner;
@@ -631,11 +645,43 @@ mod tests {
 
     stage_test_suite!(HeadersTestRunner, headers);
 
+    type Writer = <ProviderFactory<MockNodeTypesWithDB> as DatabaseProviderFactory>::ProviderRW;
+
+    #[tokio::test]
+    async fn binding_samples_discards_an_ordinary_download() {
+        let mut runner = HeadersTestRunner::with_linear_downloader();
+        let input = ExecInput { target: Some(12), checkpoint: Some(StageCheckpoint::new(10)) };
+        let headers = runner.seed_execution(input).unwrap();
+        let tip = headers.last().unwrap().num_hash();
+        let mut stage = runner.stage();
+        runner.send_tip(tip.hash);
+        runner.client.extend(headers.iter().rev().map(|h| h.clone_header())).await;
+        StageExt::<Writer>::execute_ready(&mut stage, input).await.unwrap();
+        assert!(stage.is_etl_ready && stage.header_collector.len() == 2);
+
+        Stage::<Writer>::bind_headers(&mut stage, &[tip]);
+        assert!(!stage.is_etl_ready && stage.sync_gap.is_none());
+        assert_eq!(stage.header_collector.len(), 0);
+        assert_eq!(stage.hash_collector.len(), 0);
+        assert_eq!(stage.samples, [tip]);
+    }
+
+    #[tokio::test]
+    async fn closed_gap_cannot_bypass_pending_samples() {
+        let mut runner = HeadersTestRunner::with_linear_downloader();
+        let input = ExecInput { target: Some(12), checkpoint: Some(StageCheckpoint::new(10)) };
+        let headers = runner.seed_execution(input).unwrap();
+        let mut stage = runner.stage();
+        Stage::<Writer>::bind_headers(&mut stage, &[headers.last().unwrap().num_hash()]);
+        // A tip already at the local head skips the download loop.
+        runner.send_tip(headers[0].hash());
+        StageExt::<Writer>::execute_ready(&mut stage, input).await.unwrap();
+        let db = runner.db().factory.database_provider_rw().unwrap();
+        assert_matches!(stage.execute(&db, input), Err(StageError::HeaderMismatch(12)));
+    }
+
     #[tokio::test]
     async fn guarded_timeout_can_release_the_download_generation() {
-        use reth_provider::{test_utils::MockNodeTypesWithDB, DatabaseProviderFactory};
-        use reth_stages_api::{BlockNumHash, StageExt};
-        type Writer = <ProviderFactory<MockNodeTypesWithDB> as DatabaseProviderFactory>::ProviderRW;
         let mut runner = HeadersTestRunner::with_linear_downloader();
         let input = ExecInput { target: Some(12), checkpoint: Some(StageCheckpoint::new(10)) };
         let headers = runner.seed_execution(input).unwrap();
