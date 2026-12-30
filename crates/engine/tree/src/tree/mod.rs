@@ -1659,6 +1659,8 @@ where
                     self.backfill_sync_state = BackfillSyncState::Idle;
                     if let Some(owner) = self.range_owner.take() {
                         let _ = owner.send(Err(reason));
+                    } else {
+                        warn!(target: "engine::tree", reason, "Backfill declined");
                     }
                 }
                 FromOrchestrator::Terminate { tx } => {
