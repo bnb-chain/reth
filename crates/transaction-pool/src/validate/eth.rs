@@ -921,34 +921,32 @@ where
     }
 
     fn on_new_head_block(&self, new_tip_block: &HeaderTy<Evm::Primitives>) {
-        // update all forks
-        if self.chain_spec().is_shanghai_active_at_timestamp(new_tip_block.timestamp()) {
-            self.fork_tracker.shanghai.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        // A reorg can move the tip back across a fork boundary.
+        let timestamp = new_tip_block.timestamp();
+        let chain_spec = self.chain_spec();
+        self.fork_tracker.shanghai.store(
+            chain_spec.is_shanghai_active_at_timestamp(timestamp),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.fork_tracker.cancun.store(
+            chain_spec.is_cancun_active_at_timestamp(timestamp),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.fork_tracker.prague.store(
+            chain_spec.is_prague_active_at_timestamp(timestamp),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.fork_tracker.osaka.store(
+            chain_spec.is_osaka_active_at_timestamp(timestamp),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.fork_tracker.amsterdam.store(
+            chain_spec.is_amsterdam_active_at_timestamp(timestamp),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.fork_tracker.tip_timestamp.store(timestamp, std::sync::atomic::Ordering::Relaxed);
 
-        if self.chain_spec().is_cancun_active_at_timestamp(new_tip_block.timestamp()) {
-            self.fork_tracker.cancun.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        if self.chain_spec().is_prague_active_at_timestamp(new_tip_block.timestamp()) {
-            self.fork_tracker.prague.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        if self.chain_spec().is_osaka_active_at_timestamp(new_tip_block.timestamp()) {
-            self.fork_tracker.osaka.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        if self.chain_spec().is_amsterdam_active_at_timestamp(new_tip_block.timestamp()) {
-            self.fork_tracker.amsterdam.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        self.fork_tracker
-            .tip_timestamp
-            .store(new_tip_block.timestamp(), std::sync::atomic::Ordering::Relaxed);
-
-        if let Some(blob_params) =
-            self.chain_spec().blob_params_at_timestamp(new_tip_block.timestamp())
-        {
+        if let Some(blob_params) = chain_spec.blob_params_at_timestamp(timestamp) {
             self.fork_tracker
                 .max_blob_count
                 .store(blob_params.max_blobs_per_tx, std::sync::atomic::Ordering::Relaxed);
@@ -1538,7 +1536,8 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
     fork_tracker: &ForkTracker,
 ) -> Result<(), InvalidPoolTransactionError> {
     use revm::primitives::hardfork::SpecId;
-    let spec_id = if fork_tracker.is_amsterdam_activated() {
+    let amsterdam = fork_tracker.is_amsterdam_activated();
+    let spec_id = if amsterdam {
         SpecId::AMSTERDAM
     } else if fork_tracker.is_prague_activated() {
         SpecId::PRAGUE
@@ -1550,7 +1549,7 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
 
     // EIP-2780 replaces the flat intrinsic base cost with a decomposed one that depends on
     // `tx.to` and `tx.value`.
-    let eip2780 = fork_tracker.is_amsterdam_activated().then(|| {
+    let eip2780 = amsterdam.then(|| {
         revm::context_interface::cfg::gas_params::Eip2780TxInfo {
             value: transaction.value(),
             // Self-transfer: a `Call` whose recipient is the sender itself.
@@ -1605,9 +1604,10 @@ mod tests {
     use super::*;
     use crate::{
         blobstore::InMemoryBlobStore, error::PoolErrorKind, test_utils::TransactionBuilder,
-        traits::PoolTransaction, CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        traits::PoolTransaction, CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolConfig,
+        TransactionPool,
     };
-    use alloy_consensus::Transaction;
+    use alloy_consensus::{Header, Transaction};
     use alloy_eips::{
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
@@ -1615,7 +1615,7 @@ mod tests {
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
-    use reth_chainspec::{ChainSpecBuilder, MAINNET};
+    use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::SignedTransaction;
@@ -1691,6 +1691,60 @@ mod tests {
             max_initcode_size: AtomicUsize::new(MAX_INITCODE_SIZE),
             tx_gas_limit_cap: AtomicU64::new(0),
             tx_regular_gas_cap: AtomicU64::new(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn reorg_restores_fork_rules_for_pool_admission() {
+        let spec = ChainSpecBuilder::mainnet()
+            .paris_activated()
+            .with_fork(EthereumHardfork::Shanghai, ForkCondition::Timestamp(96))
+            .with_fork(EthereumHardfork::Cancun, ForkCondition::Timestamp(97))
+            .with_prague_at(98)
+            .with_osaka_at(99)
+            .with_amsterdam_at(100)
+            .build();
+        let provider = MockEthProvider::default().with_chain_spec(spec).with_genesis_block();
+        let sender = Address::repeat_byte(1);
+        provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+        let evm = EthEvmConfig::new(provider.chain_spec());
+        let store = InMemoryBlobStore::default();
+        let validator = EthTransactionValidatorBuilder::new(provider, evm).build(store.clone());
+        let pool = Pool::new(
+            validator,
+            CoinbaseTipOrdering::default(),
+            store,
+            PoolConfig::default().with_disabled_protocol_base_fee(),
+        );
+
+        // EIP-2780 lowers the intrinsic gas for a zero-value call to another account.
+        let tx = eip1559_tx(Address::repeat_byte(2), sender, 0, 15_000);
+        for timestamp in [99, 100, 99, 98, 97, 96, 95] {
+            pool.validator().on_new_head_block(&Header {
+                timestamp,
+                gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                ..Default::default()
+            });
+            let result = pool.add_external_transaction(tx.clone()).await;
+            if timestamp == 100 {
+                result.unwrap();
+                // Force fresh validation after the reorg instead of a duplicate rejection.
+                assert_eq!(pool.remove_transactions(vec![*tx.hash()]).len(), 1);
+            } else {
+                assert!(matches!(
+                    result.unwrap_err().kind,
+                    PoolErrorKind::InvalidTransaction(
+                        InvalidPoolTransactionError::IntrinsicGasTooLow
+                    )
+                ));
+            }
+
+            let forks = pool.validator().fork_tracker();
+            assert_eq!(forks.is_shanghai_activated(), timestamp >= 96);
+            assert_eq!(forks.is_cancun_activated(), timestamp >= 97);
+            assert_eq!(forks.is_prague_activated(), timestamp >= 98);
+            assert_eq!(forks.is_osaka_activated(), timestamp >= 99);
+            assert_eq!(forks.is_amsterdam_activated(), timestamp >= 100);
         }
     }
 
