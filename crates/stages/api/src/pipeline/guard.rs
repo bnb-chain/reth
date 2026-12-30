@@ -185,12 +185,22 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         let finish = checkpoint(&db, StageId::Finish)?;
         if floor.hash.is_zero() ||
             req.floor.is_some_and(|expected| expected != floor) ||
-            finish < number ||
+            headers < number ||
             headers < finish
         {
             return Err(PipelineError::GuardRejected("stale floor or inconsistent progress"));
         }
-        let end = if req.samples.is_empty() {
+        // Stage drop resets Finish but can leave canonical headers intact. At max_block
+        // HeaderStage is skipped, so it cannot resolve the requested hash to a height.
+        let end = if finish < number || self.max_block.is_some_and(|limit| headers >= limit) {
+            if !req.samples.is_empty() ||
+                self.max_block.is_some_and(|limit| limit != headers) ||
+                db.block_hash(headers)? != Some(tip)
+            {
+                return Err(PipelineError::GuardRejected("stale floor or inconsistent progress"));
+            }
+            BlockNumHash::new(headers, tip)
+        } else if req.samples.is_empty() {
             BlockNumHash::new(0, tip)
         } else {
             let target =
@@ -233,7 +243,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         let headers = checkpoint(&db, StageId::Headers)?;
         let finish = checkpoint(&db, StageId::Finish)?;
         if run.check(&db).is_err() ||
-            finish < run.floor.number ||
+            (run.direction == Direction::Unwind && finish < run.floor.number) ||
             headers <= finish ||
             db.block_hash(headers)? != Some(tip) ||
             db.block_hash(run.end.number)? != Some(run.end.hash)

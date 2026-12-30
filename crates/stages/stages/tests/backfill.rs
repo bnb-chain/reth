@@ -16,8 +16,8 @@ use reth_provider::{
 use reth_prune::PruneModes;
 use reth_stages::{
     stages::{FinishStage, HeaderStage},
-    ControlFlow, ExecOutput, Pipeline, PipelineError, PipelineTarget, StageCheckpoint, StageError,
-    StageId, UnwindOutput,
+    BackfillRequest, BlockNumHash, ControlFlow, ExecOutput, Pipeline, PipelineError,
+    PipelineTarget, StageCheckpoint, StageError, StageId, UnwindOutput,
 };
 use reth_stages_api::test_utils::TestStage;
 use reth_static_file::StaticFileProducer;
@@ -78,6 +78,16 @@ async fn pipeline(
     detached: bool,
     bodies: TestStage,
 ) -> Pipeline<Node> {
+    pipeline_with_limit(path, download, detached, bodies, None).await
+}
+
+async fn pipeline_with_limit(
+    path: &Path,
+    download: &[SealedHeader],
+    detached: bool,
+    bodies: TestStage,
+    max_block: Option<u64>,
+) -> Pipeline<Node> {
     let db = open(path);
     let consensus = TestConsensus::default();
     consensus.set_fail_header_against_parent(detached);
@@ -86,7 +96,11 @@ async fn pipeline(
     let downloader = ReverseHeadersDownloaderBuilder::default().build(client, Arc::new(consensus));
     let (tx, rx) = watch::channel(B256::ZERO);
     let headers = HeaderStage::new(db.clone(), downloader, rx, Default::default());
-    Pipeline::builder()
+    let mut builder = Pipeline::builder();
+    if let Some(limit) = max_block {
+        builder = builder.with_max_block(limit);
+    }
+    builder
         .with_tip_sender(tx)
         .add_stage(headers)
         .add_stage(bodies)
@@ -235,5 +249,107 @@ async fn repeated_unwinds_do_not_create_finality_on_restart() {
         for id in [StageId::Headers, StageId::Bodies, StageId::Finish] {
             assert_eq!(tx.get_stage_checkpoint(id).unwrap().unwrap().block_number, target);
         }
+    }
+}
+
+// Model the checkpoints left by `stage drop bodies` with canonical headers intact.
+fn drop_bodies(path: &Path) {
+    let db = open(path);
+    let tx = db.provider_rw().unwrap();
+    for id in [StageId::Bodies, StageId::Finish] {
+        tx.save_stage_checkpoint(id, StageCheckpoint::default()).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+#[tokio::test]
+async fn dropped_bodies_resume_below_finalized_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let headers = seed(path, 104, Some(100));
+    let floor = headers[100].hash();
+    drop_bodies(path);
+
+    // Interrupt after a partial Bodies commit, while Finish is still zero.
+    let bodies = TestStage::new(StageId::Bodies)
+        .add_exec(Ok(ExecOutput::in_progress(StageCheckpoint::new(52))))
+        .add_exec(Err(StageError::ChannelClosed));
+    let run = pipeline(path, &[], false, bodies).await;
+    assert!(matches!(
+        sync(run, &headers[104]).await,
+        Err(PipelineError::Stage(StageError::ChannelClosed))
+    ));
+    check(path, floor, 104, 0, true);
+    assert_eq!(open(path).get_stage_checkpoint(StageId::Bodies).unwrap().unwrap().block_number, 52);
+
+    let wrong = pipeline(path, &[], false, bodies_at(104)).await;
+    assert!(matches!(
+        sync(wrong, &headers[105]).await,
+        Err(PipelineError::GuardRecoveryRequired("inconsistent guarded journal"))
+    ));
+    check(path, floor, 104, 0, true);
+    let resume = pipeline(path, &[], false, bodies_at(104)).await;
+    assert_eq!(
+        sync(resume, &headers[104]).await.unwrap(),
+        ControlFlow::Continue { block_number: 104 }
+    );
+    check(path, floor, 104, 104, false);
+}
+
+#[tokio::test]
+async fn dropped_stages_only_accept_ordinary_sync_to_the_local_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let headers = seed(path, 104, Some(100));
+    drop_bodies(path);
+    let floor = BlockNumHash::new(100, headers[100].hash());
+    let tip = BlockNumHash::new(104, headers[104].hash());
+    for request in [
+        BackfillRequest::from(headers[105].hash()),
+        BackfillRequest {
+            target: PipelineTarget::Sync(tip.hash),
+            floor: Some(floor),
+            samples: vec![tip],
+        },
+    ] {
+        let run = pipeline(path, &[], false, bodies_at(104)).await;
+        assert!(matches!(
+            run.run_backfill(Some(request)).await.1,
+            Err(PipelineError::GuardRejected("stale floor or inconsistent progress"))
+        ));
+        check(path, floor.hash, 104, 0, false);
+    }
+}
+
+#[tokio::test]
+async fn reached_max_block_checks_the_tip_and_finishes_lagging_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let headers = seed(path, 102, Some(100));
+    let floor = headers[100].hash();
+    {
+        let db = open(path);
+        insert_headers(&db, &headers[103..=104]);
+        let tx = db.provider_rw().unwrap();
+        tx.save_stage_checkpoint(StageId::Headers, StageCheckpoint::new(104)).unwrap();
+        tx.commit().unwrap();
+    }
+    for (limit, tip) in [(104, 105), (103, 104)] {
+        let wrong = pipeline_with_limit(path, &[], false, bodies_at(104), Some(limit)).await;
+        assert!(matches!(
+            sync(wrong, &headers[tip]).await,
+            Err(PipelineError::GuardRejected("stale floor or inconsistent progress"))
+        ));
+        check(path, floor, 104, 102, false);
+    }
+
+    // Headers is skipped both times. On the second pass all stages are skipped.
+    for bodies in [bodies_at(104), TestStage::new(StageId::Bodies)] {
+        let run = pipeline_with_limit(path, &[], false, bodies, Some(104)).await;
+        assert_eq!(
+            sync(run, &headers[104]).await.unwrap(),
+            ControlFlow::Continue { block_number: 104 }
+        );
+        check(path, floor, 104, 104, false);
     }
 }
