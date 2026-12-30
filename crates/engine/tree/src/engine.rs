@@ -16,12 +16,16 @@ use reth_ethereum_primitives::EthPrimitives;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadTypes};
 use reth_primitives_traits::{Block, NodePrimitives};
+pub use reth_stages_api::{BackfillRequest, ControlFlow};
 use std::{
     fmt::Display,
     task::{ready, Context, Poll},
     time::Instant,
 };
 use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
+
+/// Response belongs to one submission and is sent after tree reconciliation.
+pub type BackfillResponse = Result<ControlFlow, &'static str>;
 
 /// A [`ChainHandler`] that advances the chain based on incoming requests (CL engine API).
 ///
@@ -273,6 +277,13 @@ pub enum EngineApiRequest<T: PayloadTypes, N: NodePrimitives> {
         /// One final result; dropping this receiver does not cancel queued mutations.
         tx: oneshot::Sender<ProviderResult<LocalBlockOutcome>>,
     },
+    /// Internal request, unavailable via public Engine RPC.
+    Backfill {
+        /// Proof checkpoints and the local durable floor.
+        request: BackfillRequest,
+        /// One response per request, even on admission failure.
+        tx: oneshot::Sender<BackfillResponse>,
+    },
     /// Asks whether the engine knows the block with this hash, answered after every request
     /// sent before it on the same channel has been handled.
     ///
@@ -300,6 +311,9 @@ impl<T: PayloadTypes, N: NodePrimitives> Display for EngineApiRequest<T, N> {
                     "InsertExecutedBlockAndForkchoice({:?})",
                     payload.recovered_block.num_hash()
                 )
+            }
+            Self::Backfill { request, .. } => {
+                write!(f, "Backfill({})", request.target)
             }
             Self::IsBlockKnown { hash, .. } => write!(f, "IsBlockKnown({hash})"),
         }

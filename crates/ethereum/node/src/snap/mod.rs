@@ -49,6 +49,7 @@ pub struct SnapBackfillSync<N: ProviderNodeTypes, C> {
     state: SnapBackfillState<N>,
     // Target queued by the engine, started on the next poll.
     pending_target: Option<PipelineTarget>,
+    refuse_guarded: bool,
     // Latest finalized block the engine reported, kept across runs.
     finalized: watch::Sender<B256>,
 }
@@ -67,6 +68,7 @@ impl<N: ProviderNodeTypes, C> SnapBackfillSync<N, C> {
             runtime,
             state: SnapBackfillState::Idle(Some(Box::new(pipeline))),
             pending_target: None,
+            refuse_guarded: false,
             finalized: watch::channel(B256::ZERO).0,
         }
     }
@@ -80,7 +82,12 @@ where
     // Spawns a run if a target is queued and the pipeline is free.
     fn try_spawn(&mut self) -> Option<BackfillEvent> {
         if !matches!(self.state, SnapBackfillState::Idle(_)) {
-            return None
+            return None;
+        }
+        if std::mem::take(&mut self.refuse_guarded) {
+            return Some(BackfillEvent::Finished(Ok(reth_stages::ControlFlow::NoProgress {
+                block_number: None,
+            })));
         }
         let target = self.pending_target.take()?;
         // Once snap state is verified, or the node was not synced by snap, the staged pipeline
@@ -172,7 +179,11 @@ where
             // The zero hash never moves a target or anchors a pivot.
             BackfillAction::UpdateTarget(hash) | BackfillAction::UpdateFinalized(hash)
                 if hash.is_zero() => {}
-            BackfillAction::Start(target) => self.pending_target = Some(target),
+            BackfillAction::Start(req) if req.samples.is_empty() => {
+                self.pending_target = Some(req.target)
+            }
+            // Snap cannot enforce a staged finality floor during pivot installation.
+            BackfillAction::Start(_) => self.refuse_guarded = true,
             BackfillAction::UpdateTarget(hash) => {
                 if let SnapBackfillState::Running { targets, .. } = &self.state {
                     targets.send_if_modified(|current| std::mem::replace(current, hash) != hash);
@@ -349,7 +360,7 @@ mod tests {
         );
 
         // Executed state has nothing for snap to download, so the pipeline runs alone.
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target())));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target()).into()));
         assert!(matches!(poll_once(&mut backfill), Poll::Ready(BackfillEvent::Started(_))));
         assert!(matches!(backfill.state, SnapBackfillState::Staged(_)));
         assert!(matches!(poll_fn(|cx| backfill.poll(cx)).await, BackfillEvent::Finished(Ok(_))));
@@ -376,7 +387,7 @@ mod tests {
     fn a_zero_hash_target_fails_without_starting_a_run() {
         let (mut backfill, _events) = backfill(TestStage::new(StageId::Headers));
 
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(B256::ZERO)));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(B256::ZERO).into()));
 
         assert!(matches!(poll_once(&mut backfill), Poll::Ready(BackfillEvent::Finished(Err(_)))));
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
@@ -409,7 +420,7 @@ mod tests {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
 
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target())));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target()).into()));
         assert!(matches!(
             poll_once(&mut backfill),
             Poll::Ready(BackfillEvent::Started(PipelineTarget::Sync(hash))) if hash == target()
@@ -429,7 +440,7 @@ mod tests {
         assert_eq!(*observer.borrow_and_update(), next_target());
         assert!(!observer.has_changed().unwrap());
         // A second start cannot run beside the active one.
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(next_target())));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(next_target()).into()));
         assert!(poll_once(&mut backfill).is_pending());
     }
 
@@ -437,7 +448,7 @@ mod tests {
     async fn a_dropped_backfill_stops_its_run_and_releases_the_pipeline() {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target())));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target()).into()));
         assert!(poll_once(&mut backfill).is_ready());
         headers_reach(&mut events, 0).await;
 
@@ -456,7 +467,7 @@ mod tests {
     async fn node_shutdown_keeps_committed_progress() {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target())));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target()).into()));
         assert!(poll_once(&mut backfill).is_ready());
         headers_reach(&mut events, 0).await;
 
@@ -471,7 +482,7 @@ mod tests {
     async fn a_failed_run_returns_the_pipeline() {
         let (mut backfill, _events) =
             backfill(TestStage::new(StageId::Headers).add_exec(Err(StageError::ChannelClosed)));
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target())));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Sync(target()).into()));
         assert!(poll_once(&mut backfill).is_ready());
 
         assert!(matches!(poll_fn(|cx| backfill.poll(cx)).await, BackfillEvent::Finished(Err(_))));
@@ -483,7 +494,7 @@ mod tests {
     async fn an_unwind_target_fails_without_starting_a_run() {
         let (mut backfill, _events) = backfill(TestStage::new(StageId::Headers));
 
-        backfill.on_action(BackfillAction::Start(PipelineTarget::Unwind(1)));
+        backfill.on_action(BackfillAction::Start(PipelineTarget::Unwind(1).into()));
 
         assert!(matches!(poll_once(&mut backfill), Poll::Ready(BackfillEvent::Finished(Err(_)))));
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));

@@ -10,7 +10,9 @@
 use alloy_primitives::B256;
 use futures::FutureExt;
 use reth_provider::providers::ProviderNodeTypes;
-use reth_stages_api::{ControlFlow, Pipeline, PipelineError, PipelineTarget, PipelineWithResult};
+use reth_stages_api::{
+    BackfillRequest, ControlFlow, Pipeline, PipelineError, PipelineTarget, PipelineWithResult,
+};
 use reth_tasks::Runtime;
 use std::task::{ready, Context, Poll};
 use tokio::sync::oneshot;
@@ -26,7 +28,7 @@ pub enum BackfillSyncState {
     /// A backfill action has been sent to the pipeline, but processing has not started yet.
     Pending,
     /// A backfill synchronization must be re-evaluated after persistence catches up.
-    PendingRevalidation,
+    PendingRevalidation(Box<BackfillRequest>),
     /// The node is actively engaged in backfill synchronization.
     Active,
 }
@@ -44,7 +46,7 @@ impl BackfillSyncState {
 
     /// Returns true if backfill must be re-evaluated before it can start.
     pub const fn is_pending_revalidation(&self) -> bool {
-        matches!(self, Self::PendingRevalidation)
+        matches!(self, Self::PendingRevalidation(_))
     }
 
     /// Returns true if the state is active.
@@ -66,7 +68,7 @@ pub trait BackfillSync: Send {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackfillAction {
     /// Start backfilling with the given target.
-    Start(PipelineTarget),
+    Start(BackfillRequest),
     /// Moves the target of a running backfill to the new forkchoice head, without starting another
     /// run. It may arrive when no run is active, in which case it should be ignored.
     UpdateTarget(B256),
@@ -84,6 +86,13 @@ pub enum BackfillEvent {
     ///
     /// If this is returned, backfill sync is idle.
     Finished(Result<ControlFlow, PipelineError>),
+    /// A detached header was unwound and the shorter chain was verified on disk.
+    RetryAttachment {
+        /// Local Headers height observed by the pipeline.
+        from: u64,
+        /// Committed unwind height.
+        to: u64,
+    },
     /// Sync task was dropped after it was started, unable to receive it because
     /// channel closed. This would indicate a panicked task.
     TaskDropped(String),
@@ -98,7 +107,7 @@ pub struct PipelineSync<N: ProviderNodeTypes> {
     /// The pipeline is used for large ranges.
     pipeline_state: PipelineState<N>,
     /// Pending target block for the pipeline to sync
-    pending_pipeline_target: Option<PipelineTarget>,
+    pending_pipeline_target: Option<BackfillRequest>,
 }
 
 impl<N: ProviderNodeTypes> PipelineSync<N> {
@@ -130,16 +139,16 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
     /// Sets a new target to sync the pipeline to.
     ///
     /// But ensures the target is not the zero hash.
-    fn set_pipeline_sync_target(&mut self, target: PipelineTarget) {
-        if target.sync_target().is_some_and(|target| target.is_zero()) {
+    fn set_pipeline_sync_target(&mut self, request: BackfillRequest) {
+        if request.target.sync_target().is_some_and(|target| target.is_zero()) {
             trace!(
                 target: "consensus::engine::sync",
                 "Pipeline target cannot be zero hash."
             );
             // precaution to never sync to the zero hash
-            return
+            return;
         }
-        self.pending_pipeline_target = Some(target);
+        self.pending_pipeline_target = Some(request);
     }
 
     /// This will spawn the pipeline if it is idle and a target is set or if the pipeline is set to
@@ -147,14 +156,15 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
     fn try_spawn_pipeline(&mut self) -> Option<BackfillEvent> {
         match &mut self.pipeline_state {
             PipelineState::Idle(pipeline) => {
-                let target = self.pending_pipeline_target.take()?;
+                let pending = self.pending_pipeline_target.take()?;
+                let target = pending.target;
                 let (tx, rx) = oneshot::channel();
 
                 let pipeline = pipeline.take().expect("exists");
                 self.pipeline_task_spawner.spawn_critical_blocking_task(
                     "pipeline task",
                     async move {
-                        let result = pipeline.run_as_fut(Some(target)).await;
+                        let result = pipeline.run_backfill(Some(pending)).await;
                         let _ = tx.send(result);
                     },
                 );
@@ -178,8 +188,14 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
         };
         let ev = match res {
             Ok((pipeline, result)) => {
+                let from = pipeline.attachment_from();
                 self.pipeline_state = PipelineState::Idle(Some(Box::new(pipeline)));
-                BackfillEvent::Finished(result)
+                match (from, result) {
+                    (Some(from), Ok(ControlFlow::Unwind { target, bad_block: None })) => {
+                        BackfillEvent::RetryAttachment { from, to: target }
+                    }
+                    (_, result) => BackfillEvent::Finished(result),
+                }
             }
             Err(why) => {
                 // failed to receive the pipeline
@@ -194,7 +210,7 @@ impl<N: ProviderNodeTypes> BackfillSync for PipelineSync<N> {
     fn on_action(&mut self, event: BackfillAction) {
         match event {
             BackfillAction::Start(target) => self.set_pipeline_sync_target(target),
-            // Ordinary backfill finishes its current range before the engine re-evaluates FCU.
+            // Backfill finishes its current range before the engine re-evaluates FCU.
             BackfillAction::UpdateTarget(_) | BackfillAction::UpdateFinalized(_) => {}
         }
     }
@@ -202,14 +218,14 @@ impl<N: ProviderNodeTypes> BackfillSync for PipelineSync<N> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<BackfillEvent> {
         // try to spawn a pipeline if a target is set
         if let Some(event) = self.try_spawn_pipeline() {
-            return Poll::Ready(event)
+            return Poll::Ready(event);
         }
 
         // make sure we poll the pipeline if it's active, and return any ready pipeline events
         if self.is_pipeline_active() {
             // advance the pipeline
             if let Poll::Ready(event) = self.poll_pipeline(cx) {
-                return Poll::Ready(event)
+                return Poll::Ready(event);
             }
         }
 
@@ -361,7 +377,7 @@ mod tests {
         // sync target not set, pipeline not started
         assert_matches!(next_event, Poll::Pending);
 
-        pipeline_sync.on_action(BackfillAction::Start(PipelineTarget::Sync(tip)));
+        pipeline_sync.on_action(BackfillAction::Start(PipelineTarget::Sync(tip).into()));
 
         let sync_future = poll_fn(|cx| pipeline_sync.poll(cx));
         let next_event = poll!(sync_future);
@@ -394,7 +410,7 @@ mod tests {
         let head = B256::repeat_byte(1);
         let actions = VecDeque::from([
             BackfillAction::UpdateTarget(head),
-            BackfillAction::Start(PipelineTarget::Sync(head)),
+            BackfillAction::Start(PipelineTarget::Sync(head).into()),
         ]);
         let downloader = CountedClears::default();
         let clears = Arc::clone(&downloader.0);

@@ -21,12 +21,15 @@ use tokio_util::sync::PollSender;
 /// The maximum number of header results to hold in the buffer.
 pub const HEADERS_TASK_BUFFER_SIZE: usize = 8;
 
+type Reply<H> = (u64, HeadersDownloaderResult<Vec<SealedHeader<H>>, H>);
+
 /// A [HeaderDownloader] that drives a spawned [HeaderDownloader] on a spawned task.
 #[derive(Debug)]
 #[pin_project]
 pub struct TaskDownloader<H: Sealable> {
     #[pin]
-    from_downloader: ReceiverStream<HeadersDownloaderResult<Vec<SealedHeader<H>>, H>>,
+    from_downloader: ReceiverStream<Reply<H>>,
+    generation: u64,
     to_downloader: UnboundedSender<DownloaderUpdates<H>>,
 }
 
@@ -43,18 +46,24 @@ impl<H: Sealable + Send + Sync + Unpin + 'static> TaskDownloader<H> {
         let (to_downloader, updates_rx) = mpsc::unbounded_channel();
 
         let downloader = SpawnedDownloader {
+            generation: 0,
             headers_tx: PollSender::new(headers_tx),
             updates: UnboundedReceiverStream::new(updates_rx),
             downloader,
         };
         runtime.spawn_task(downloader);
 
-        Self { from_downloader: ReceiverStream::new(headers_rx), to_downloader }
+        Self { generation: 0, from_downloader: ReceiverStream::new(headers_rx), to_downloader }
     }
 }
 
 impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader for TaskDownloader<H> {
     type Header = H;
+
+    fn discard_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let _ = self.to_downloader.send(DownloaderUpdates::Discard(self.generation));
+    }
 
     fn update_sync_gap(&mut self, head: SealedHeader<H>, target: SyncTarget) {
         let _ = self.to_downloader.send(DownloaderUpdates::UpdateSyncGap(head, target));
@@ -77,15 +86,24 @@ impl<H: Sealable> Stream for TaskDownloader<H> {
     type Item = HeadersDownloaderResult<Vec<SealedHeader<H>>, H>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.project().from_downloader.poll_next(cx)
+        let mut this = self.project();
+        loop {
+            let Some((generation, batch)) = ready!(this.from_downloader.as_mut().poll_next(cx))
+            else {
+                return Poll::Ready(None);
+            };
+            if generation == *this.generation {
+                return Poll::Ready(Some(batch));
+            }
+        }
     }
 }
 
 /// A [`HeaderDownloader`] that runs on its own task
-#[expect(clippy::complexity)]
 struct SpawnedDownloader<T: HeaderDownloader> {
     updates: UnboundedReceiverStream<DownloaderUpdates<T::Header>>,
-    headers_tx: PollSender<HeadersDownloaderResult<Vec<SealedHeader<T::Header>>, T::Header>>,
+    generation: u64,
+    headers_tx: PollSender<Reply<T::Header>>,
     downloader: T,
 }
 
@@ -105,6 +123,10 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
                         return Poll::Ready(())
                     }
                     Poll::Ready(Some(update)) => match update {
+                        DownloaderUpdates::Discard(generation) => {
+                            this.generation = generation;
+                            this.downloader.discard_pending();
+                        }
                         DownloaderUpdates::UpdateSyncGap(head, target) => {
                             this.downloader.update_sync_gap(head, target);
                         }
@@ -125,7 +147,7 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
                 Ok(()) => {
                     match ready!(this.downloader.poll_next_unpin(cx)) {
                         Some(headers) => {
-                            if this.headers_tx.send_item(headers).is_err() {
+                            if this.headers_tx.send_item((this.generation, headers)).is_err() {
                                 // channel closed, this means [TaskDownloader] was dropped, so we
                                 // can also exit
                                 return Poll::Ready(())
@@ -147,6 +169,7 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
 /// Commands delegated to the spawned [`HeaderDownloader`]
 #[derive(Debug)]
 enum DownloaderUpdates<H> {
+    Discard(u64),
     UpdateSyncGap(SealedHeader<H>, SyncTarget),
     UpdateLocalHead(SealedHeader<H>),
     UpdateSyncTarget(SyncTarget),

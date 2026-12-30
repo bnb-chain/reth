@@ -59,6 +59,9 @@ pub struct HeaderStage<Provider, Downloader: HeaderDownloader> {
     header_collector: Collector<BlockNumber, Bytes>,
     /// Returns true if the ETL collector has all necessary headers to fill the gap.
     is_etl_ready: bool,
+    /// Samples still to be seen, popped in reverse block order.
+    samples: Vec<reth_stages_api::BlockNumHash>,
+    idle: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
 // === impl HeaderStage ===
@@ -82,6 +85,8 @@ where
             hash_collector: Collector::new(etl_config.file_size / 2, etl_config.dir.clone()),
             header_collector: Collector::new(etl_config.file_size / 2, etl_config.dir),
             is_etl_ready: false,
+            samples: Vec::new(),
+            idle: None,
         }
     }
 
@@ -199,6 +204,18 @@ where
         StageId::Headers
     }
 
+    fn bind_headers(&mut self, samples: &[reth_stages_api::BlockNumHash]) -> bool {
+        if self.idle.is_some() {
+            self.downloader.discard_pending();
+            self.clear_etl_state();
+        }
+        self.samples.clear();
+        self.samples.extend_from_slice(samples);
+        self.idle = (!samples.is_empty())
+            .then(|| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(120))));
+        true
+    }
+
     fn poll_execute_ready(
         &mut self,
         cx: &mut Context<'_>,
@@ -241,11 +258,35 @@ where
 
         // We only want to stop once we have all the headers on ETL filespace (disk).
         loop {
+            if self
+                .idle
+                .as_mut()
+                .is_some_and(|delay| std::future::Future::poll(delay.as_mut(), cx).is_ready())
+            {
+                return Poll::Ready(Err(StageError::GuardedHeadersStalled));
+            }
             match ready!(self.downloader.poll_next_unpin(cx)) {
                 Some(Ok(headers)) => {
                     info!(target: "sync::stages::headers", total = headers.len(), from_block = headers.first().map(|h| h.number()), to_block = headers.last().map(|h| h.number()), "Received headers");
+                    if let Some(timer) = &mut self.idle &&
+                        !headers.is_empty()
+                    {
+                        timer.as_mut().reset(
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+                        );
+                    }
                     for header in headers {
                         let header_number = header.number();
+                        if let Some(point) = self.samples.last() {
+                            if header_number < point.number ||
+                                (header_number == point.number && header.hash() != point.hash)
+                            {
+                                return Poll::Ready(Err(StageError::HeaderMismatch(point.number)));
+                            }
+                            if header_number == point.number {
+                                self.samples.pop();
+                            }
+                        }
 
                         self.hash_collector.insert(header.hash(), header_number)?;
                         self.header_collector
@@ -589,6 +630,28 @@ mod tests {
     }
 
     stage_test_suite!(HeadersTestRunner, headers);
+
+    #[tokio::test]
+    async fn guarded_timeout_can_release_the_download_generation() {
+        use reth_provider::{test_utils::MockNodeTypesWithDB, DatabaseProviderFactory};
+        use reth_stages_api::{BlockNumHash, StageExt};
+        type Writer = <ProviderFactory<MockNodeTypesWithDB> as DatabaseProviderFactory>::ProviderRW;
+        let mut runner = HeadersTestRunner::with_linear_downloader();
+        let input = ExecInput { target: Some(12), checkpoint: Some(StageCheckpoint::new(10)) };
+        let headers = runner.seed_execution(input).unwrap();
+        let hash = headers.last().unwrap().hash();
+        runner.send_tip(hash);
+        let mut stage = runner.stage();
+        assert!(Stage::<Writer>::bind_headers(&mut stage, &[BlockNumHash::new(12, hash)]));
+        stage.idle = Some(Box::pin(tokio::time::sleep(std::time::Duration::ZERO)));
+        stage.idle.as_mut().unwrap().as_mut().await;
+        assert_matches!(
+            StageExt::<Writer>::execute_ready(&mut stage, input).await,
+            Err(StageError::GuardedHeadersStalled)
+        );
+        Stage::<Writer>::bind_headers(&mut stage, &[]);
+        assert!(stage.idle.is_none() && stage.samples.is_empty() && stage.sync_gap.is_none());
+    }
 
     /// Execute the stage with linear downloader, unwinds, and ensures that the database tables
     /// along with the static files are cleaned up.

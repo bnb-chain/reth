@@ -1136,9 +1136,14 @@ where
     ) -> ProviderResult<Option<B256>> {
         // We skip the era stage if it's not enabled
         let era_enabled = self.era_import_source().is_some();
-        let mut all_stages = StageId::ALL
-            .into_iter()
-            .filter(|id| (era_enabled || id != &StageId::Era) && !disabled_stages.contains(id));
+        // OfflineStages only installs PruneSenderRecovery when its prune mode is enabled.
+        // Live persistence can leave an old checkpoint even when that stage is absent.
+        let prune_senders = self.prune_modes().sender_recovery.is_some();
+        let mut all_stages = StageId::ALL.into_iter().filter(|id| {
+            (era_enabled || id != &StageId::Era) &&
+                (prune_senders || id != &StageId::PruneSenderRecovery) &&
+                !disabled_stages.contains(id)
+        });
 
         // Get the expected first stage based on config.
         let first_stage = all_stages.next().expect("there must be at least one stage");

@@ -244,6 +244,11 @@ pub trait Stage<Provider>: Send {
     /// Stage IDs must be unique.
     fn id(&self) -> StageId;
 
+    /// Bind a descending download to ascending checkpoints. Empty input releases the binding.
+    fn bind_headers(&mut self, _samples: &[crate::BlockNumHash]) -> bool {
+        false
+    }
+
     /// Returns `Poll::Ready(Ok(()))` when the stage is ready to execute the given range.
     ///
     /// This method is heavily inspired by [tower](https://crates.io/crates/tower)'s `Service` trait.

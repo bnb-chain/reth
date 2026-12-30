@@ -65,7 +65,7 @@ where
     ///
     /// CAUTION: This function should be used with care and with a valid target.
     pub fn start_backfill_sync(&mut self, target: impl Into<PipelineTarget>) {
-        self.backfill_sync.on_action(BackfillAction::Start(target.into()));
+        self.backfill_sync.on_action(BackfillAction::Start(target.into().into()));
     }
 
     /// Internal function used to advance the chain.
@@ -88,12 +88,25 @@ where
                         this.handler.on_event(FromOrchestrator::BackfillSyncStarted);
                         return Poll::Ready(ChainEvent::BackfillSyncStarted);
                     }
+                    BackfillEvent::RetryAttachment { from, to } => {
+                        tracing::debug!(from, to, "Committed detached header unwind");
+                        this.handler.on_event(FromOrchestrator::BackfillSyncFinished(
+                            ControlFlow::Unwind { target: to, bad_block: None },
+                            Some(from),
+                        ));
+                        return Poll::Ready(ChainEvent::BackfillSyncFinished)
+                    }
                     BackfillEvent::Finished(res) => {
                         return match res {
                             Ok(ctrl) => {
                                 tracing::debug!(?ctrl, "backfill sync finished");
                                 // notify handler that backfill sync finished
-                                this.handler.on_event(FromOrchestrator::BackfillSyncFinished(ctrl));
+                                this.handler
+                                    .on_event(FromOrchestrator::BackfillSyncFinished(ctrl, None));
+                                Poll::Ready(ChainEvent::BackfillSyncFinished)
+                            }
+                            Err(reth_stages_api::PipelineError::GuardRejected(reason)) => {
+                                this.handler.on_event(FromOrchestrator::Declined(reason));
                                 Poll::Ready(ChainEvent::BackfillSyncFinished)
                             }
                             Err(err) => {
@@ -221,8 +234,10 @@ pub enum HandlerEvent<T> {
 /// Internal events issued by the [`ChainOrchestrator`].
 #[derive(Debug)]
 pub enum FromOrchestrator {
-    /// Invoked when backfill sync finished
-    BackfillSyncFinished(ControlFlow),
+    /// Committed result and, only for a verified attachment retry, the previous Headers tip.
+    BackfillSyncFinished(ControlFlow, Option<u64>),
+    /// Guard declined before mutating canonical state.
+    Declined(&'static str),
     /// Invoked when backfill sync started
     BackfillSyncStarted,
     /// Gracefully terminate the engine service.
