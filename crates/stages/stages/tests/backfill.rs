@@ -41,7 +41,7 @@ fn open(path: &Path) -> ProviderFactory<Node> {
     .unwrap()
 }
 
-fn seed(path: &Path, height: u64) -> Vec<SealedHeader> {
+fn seed(path: &Path, height: u64, finalized: Option<u64>) -> Vec<SealedHeader> {
     let headers = random_header_range(&mut rng(), 0..141, B256::ZERO);
     let db = open(path);
     insert_headers(&db, &headers[..=height as usize]);
@@ -49,7 +49,9 @@ fn seed(path: &Path, height: u64) -> Vec<SealedHeader> {
     for id in [StageId::Headers, StageId::Bodies, StageId::Finish] {
         tx.save_stage_checkpoint(id, StageCheckpoint::new(height)).unwrap();
     }
-    tx.save_finalized_block_number(100).unwrap();
+    if let Some(number) = finalized {
+        tx.save_finalized_block_number(number).unwrap();
+    }
     tx.save_safe_block_number(100).unwrap();
     tx.commit().unwrap();
     headers
@@ -118,7 +120,7 @@ async fn interrupted_execution_resumes_after_maintenance_unwind() {
     for target in [140, 120, 102, 101] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        let headers = seed(path, 102);
+        let headers = seed(path, 102, Some(100));
         let floor = headers[100].hash();
         let run = pipeline(path, &headers[103..], false, interrupted_bodies()).await;
         assert!(matches!(
@@ -156,7 +158,7 @@ async fn interrupted_execution_resumes_after_maintenance_unwind() {
 }
 
 async fn interrupt_unwind(path: &Path) -> Vec<SealedHeader> {
-    let headers = seed(path, 104);
+    let headers = seed(path, 104, Some(100));
     let run = pipeline(path, &headers[105..106], true, interrupted_bodies()).await;
     assert!(matches!(
         sync(run, &headers[105]).await,
@@ -211,4 +213,27 @@ async fn interrupted_unwind_resumes_then_stops_at_finalized() {
         Err(PipelineError::GuardRejected("cannot attach at finalized block"))
     ));
     check(path, floor, 100, 100, false);
+}
+
+#[tokio::test]
+async fn repeated_unwinds_do_not_create_finality_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let headers = seed(path, 104, None);
+
+    // Reopen between attempts. A stored Safe alone must not stop the next unwind.
+    for (tip, target) in [(105, 101), (102, 98)] {
+        let run = pipeline(path, &headers[tip..=tip], true, bodies_at(target)).await;
+        assert_eq!(
+            sync(run, &headers[tip]).await.unwrap(),
+            ControlFlow::Unwind { target, bad_block: None }
+        );
+        let db = open(path);
+        let tx = db.provider().unwrap();
+        assert_eq!(tx.last_finalized_block_number().unwrap(), None);
+        assert_eq!(tx.last_safe_block_number().unwrap(), Some(target.min(100)));
+        for id in [StageId::Headers, StageId::Bodies, StageId::Finish] {
+            assert_eq!(tx.get_stage_checkpoint(id).unwrap().unwrap().block_number, target);
+        }
+    }
 }

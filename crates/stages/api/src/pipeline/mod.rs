@@ -481,18 +481,13 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                             });
                         }
 
-                        // update finalized and safe block if needed
-                        let last_saved_finalized_block_number =
-                            provider_rw.last_finalized_block_number()?;
-
-                        // If None, that means the finalized block is not written so we should
-                        // always save in that case
-                        if last_saved_finalized_block_number.is_none() ||
-                            Some(checkpoint.block_number) < last_saved_finalized_block_number
+                        // An unwind cannot establish finality. Creating a marker here would
+                        // prevent the next backfill from searching for an earlier ancestor.
+                        if provider_rw
+                            .last_finalized_block_number()?
+                            .is_some_and(|finalized| checkpoint.block_number < finalized)
                         {
-                            provider_rw.save_finalized_block_number(BlockNumber::from(
-                                checkpoint.block_number,
-                            ))?;
+                            provider_rw.save_finalized_block_number(checkpoint.block_number)?;
                         }
 
                         let last_saved_safe_block_number = provider_rw.last_safe_block_number()?;
