@@ -35,6 +35,9 @@ pub trait HeaderDownloader:
     /// Updates the block number of the local database
     fn update_local_head(&mut self, head: SealedHeader<Self::Header>);
 
+    /// Invalidate queued results before starting an independent download.
+    fn discard_pending(&mut self) {}
+
     /// Updates the target we want to sync to.
     fn update_sync_target(&mut self, target: SyncTarget);
 

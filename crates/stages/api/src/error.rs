@@ -40,6 +40,12 @@ impl BlockErrorKind {
 /// A stage execution error.
 #[derive(Error, Debug)]
 pub enum StageError {
+    /// A downloaded header did not match an authenticated checkpoint.
+    #[error("authenticated header mismatch at block {0}")]
+    HeaderMismatch(u64),
+    /// No validated header batch arrived during the guarded download deadline.
+    #[error("guarded header download stalled")]
+    GuardedHeadersStalled,
     /// The stage encountered an error related to a block.
     #[error("stage encountered an error in block #{number}: {error}", number = block.block.number)]
     Block {
@@ -161,6 +167,12 @@ impl From<DecompressError> for StageError {
 /// A pipeline execution error.
 #[derive(Error, Debug)]
 pub enum PipelineError {
+    /// An authenticated sync request no longer matches local history.
+    #[error("guarded sync rejected: {0}")]
+    GuardRejected(&'static str),
+    /// Stage commits may already be visible. The engine must stop and recover from disk.
+    #[error("guarded pipeline requires recovery: {0}")]
+    GuardRecoveryRequired(&'static str),
     /// The pipeline encountered an irrecoverable error in one of the stages.
     #[error(transparent)]
     Stage(#[from] StageError),

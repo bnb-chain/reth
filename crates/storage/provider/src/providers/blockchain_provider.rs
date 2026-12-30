@@ -47,7 +47,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tracing::trace;
+use tracing::{trace, warn};
 
 /// Number of most-recent blocks whose state roots remain resolvable via
 /// [`StateRangeProviderFactory::state_range_provider`].
@@ -113,16 +113,21 @@ impl<N: ProviderNodeTypes> BlockchainProvider<N> {
             .map(|num| provider.sealed_header(num))
             .transpose()?
             .flatten();
-        let safe_header = provider
-            .last_safe_block_number()?
-            .or_else(|| {
-                // for the purpose of this we can also use the finalized block if we don't have the
-                // safe block
-                provider.last_finalized_block_number().ok().flatten()
-            })
-            .map(|num| provider.sealed_header(num))
-            .transpose()?
-            .flatten();
+        // Backfill can persist Finalized separately before the next block batch saves Safe.
+        // Restore at least the canonical finalized header in memory without rewriting ChainState.
+        let safe_header = match (provider.last_safe_block_number()?, &finalized_header) {
+            (Some(safe), Some(finalized)) if safe < finalized.number() => {
+                warn!(
+                    target: "providers::blockchain",
+                    safe,
+                    finalized = finalized.number(),
+                    "Persisted Safe is behind Finalized, using Finalized as Safe at startup"
+                );
+                Some(finalized.clone())
+            }
+            (Some(safe), _) => provider.sealed_header(safe)?,
+            (None, _) => finalized_header.clone(),
+        };
         let bal_store = storage.bal_store().clone();
 
         Ok(Self {
@@ -1097,7 +1102,7 @@ mod tests {
             create_test_provider_factory, create_test_provider_factory_with_chain_spec,
             MockNodeTypesWithDB,
         },
-        BlockWriter, CanonChainTracker, ProviderFactory, SaveBlocksInput,
+        BlockWriter, CanonChainTracker, ChainStateBlockWriter, ProviderFactory, SaveBlocksInput,
     };
     use alloy_consensus::constants::EMPTY_ROOT_HASH;
     use alloy_eips::{BlockHashOrNumber, BlockNumHash, BlockNumberOrTag};
@@ -2402,6 +2407,28 @@ mod tests {
                 .unwrap()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn startup_uses_finalized_as_the_safe_lower_bound() -> eyre::Result<()> {
+        let (provider, blocks, _, _) =
+            provider_with_random_blocks(&mut generators::rng(), 4, 0, Default::default())?;
+        let finalized = blocks[2].num_hash();
+        for safe in [None, Some(1), Some(2), Some(3)] {
+            let db = provider.database_provider_rw()?;
+            db.save_finalized_block_number(finalized.number)?;
+            if let Some(number) = safe {
+                db.save_safe_block_number(number)?;
+            }
+            db.commit()?;
+
+            let reopened = BlockchainProvider::new(provider.database.clone())?;
+            let expected = if safe == Some(3) { blocks[3].num_hash() } else { finalized };
+            assert_eq!(reopened.finalized_block_num_hash()?, Some(finalized));
+            assert_eq!(reopened.safe_block_num_hash()?, Some(expected));
+            assert_eq!(reopened.database.provider()?.last_safe_block_number()?, safe);
+        }
         Ok(())
     }
 

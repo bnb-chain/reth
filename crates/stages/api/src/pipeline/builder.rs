@@ -85,6 +85,7 @@ impl<Provider> PipelineBuilder<Provider> {
             static_file_producer,
             tip_tx,
             event_sender: Default::default(),
+            guard: None,
             progress: Default::default(),
             metrics_tx,
             fail_on_unwind,

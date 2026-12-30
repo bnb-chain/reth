@@ -1,12 +1,14 @@
-use crate::metrics::PersistenceMetrics;
+use crate::{metrics::PersistenceMetrics, tree::error::AdvancePersistenceError};
 use alloy_eips::BlockNumHash;
 use crossbeam_channel::Sender as CrossbeamSender;
+use reth_db::tables::ChainStateKey;
 use reth_errors::ProviderError;
 use reth_ethereum_primitives::EthPrimitives;
 use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
 use reth_provider::{
     providers::ProviderNodeTypes, BalProvider, BlockExecutionWriter, BlockHashReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, ProviderFactory, SaveBlocksInput,
+    BlockNumReader, ChainStateBlockReader, ChainStateBlockWriter, DBProvider,
+    DatabaseProviderFactory, ProviderFactory, SaveBlocksInput,
 };
 use reth_prune::{PrunerError, PrunerWithFactory};
 use reth_stages_api::{MetricEvent, MetricEventsSender};
@@ -121,6 +123,10 @@ where
                 PersistenceAction::SaveFinalizedBlock(finalized_block) => {
                     self.pending_finalized_block = Some(finalized_block);
                 }
+                PersistenceAction::ReconcileChainState(key, point, reply) => {
+                    let result = self.reconcile_chain_state(key, point);
+                    let _ = reply.send(result);
+                }
                 PersistenceAction::SaveSafeBlock(safe_block) => {
                     self.pending_safe_block = Some(safe_block);
                 }
@@ -224,6 +230,45 @@ where
         Ok(PersistenceResult { last_block, last_state_trie_block, commit_duration: Some(elapsed) })
     }
 
+    /// Serialize with `SaveBlocks` and acknowledge only after a successful commit.
+    fn reconcile_chain_state(
+        &mut self,
+        key: ChainStateKey,
+        point: BlockNumHash,
+    ) -> Result<(), ProviderError> {
+        let db = self.provider.database_provider_rw()?;
+        let canonical = db.block_hash(point.number)? == Some(point.hash);
+        match key {
+            ChainStateKey::LastFinalizedBlock => {
+                let saved = db.last_finalized_block_number()?;
+                if !canonical ||
+                    point.number > db.best_block_number()? ||
+                    saved.is_some_and(|n| n > point.number) ||
+                    self.pending_finalized_block.is_some_and(|n| n > point.number)
+                {
+                    return Err(ProviderError::FinalizedBlockNotFound);
+                }
+                if saved != Some(point.number) {
+                    db.save_finalized_block_number(point.number)?;
+                    db.commit()?;
+                }
+                // A later SaveBlocks must not replay a superseded forkchoice update.
+                self.pending_finalized_block = None;
+            }
+            ChainStateKey::LastSafeBlock => {
+                if !canonical {
+                    return Err(ProviderError::SafeBlockNotFound);
+                }
+                if db.last_safe_block_number()? != Some(point.number) {
+                    db.save_safe_block_number(point.number)?;
+                    db.commit()?;
+                }
+                self.pending_safe_block = None;
+            }
+        }
+        Ok(())
+    }
+
     fn maybe_run_pruner(&mut self, block_number: u64) -> Result<(), PersistenceError> {
         // The durable save is already committed at this point, so pruning can happen after we
         // acknowledge the save without extending the synchronous persistence wait.
@@ -278,6 +323,9 @@ pub enum PersistenceAction<N: NodePrimitives = EthPrimitives> {
 
     /// Update the persisted safe block on disk
     SaveSafeBlock(u64),
+
+    /// Confirm Finalized before backfill or repair Safe after a branch change.
+    ReconcileChainState(ChainStateKey, BlockNumHash, CrossbeamSender<Result<(), ProviderError>>),
 }
 
 /// A handle to the persistence service
@@ -372,6 +420,18 @@ impl<T: NodePrimitives> PersistenceHandle<T> {
         safe_block: u64,
     ) -> Result<(), SendError<PersistenceAction<T>>> {
         self.send_action(PersistenceAction::SaveSafeBlock(safe_block))
+    }
+
+    /// Wait for the persistence service to confirm a canonical marker at pipeline handoff.
+    pub(crate) fn reconcile_chain_state(
+        &self,
+        key: ChainStateKey,
+        point: BlockNumHash,
+    ) -> Result<(), ProviderError> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.send_action(PersistenceAction::ReconcileChainState(key, point, tx))
+            .map_err(|_| ProviderError::other(AdvancePersistenceError::ChannelClosed))?;
+        rx.recv().map_err(ProviderError::other)?
     }
 
     /// Tells the persistence service to remove blocks above a certain block number. The removed
@@ -539,6 +599,39 @@ mod tests {
         fn get_by_hashes(&self, block_hashes: &[BlockHash]) -> ProviderResult<Vec<Option<Bytes>>> {
             Ok(vec![None; block_hashes.len()])
         }
+    }
+
+    #[test]
+    fn safe_repair_rejects_a_hash_from_another_branch() {
+        let handle = default_persistence_handle();
+        assert!(matches!(
+            handle.reconcile_chain_state(
+                ChainStateKey::LastSafeBlock,
+                BlockNumHash::new(0, B256::repeat_byte(42))
+            ),
+            Err(ProviderError::SafeBlockNotFound)
+        ));
+    }
+
+    #[test]
+    fn finalized_confirmation_checks_canonical_hash_and_never_regresses() {
+        let handle = default_persistence_handle();
+        let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..3).collect();
+        let first = blocks[0].recovered_block().num_hash();
+        let second = blocks[1].recovered_block().num_hash();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        handle.save_blocks(full_save_input(blocks), tx).unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let confirm =
+            |point| handle.reconcile_chain_state(ChainStateKey::LastFinalizedBlock, point);
+        let wrong = BlockNumHash::new(first.number, B256::repeat_byte(42));
+        assert!(matches!(confirm(wrong), Err(ProviderError::FinalizedBlockNotFound)));
+        handle.save_finalized_block_number(second.number).unwrap();
+        assert!(matches!(confirm(first), Err(ProviderError::FinalizedBlockNotFound)));
+        confirm(second).unwrap();
+        confirm(second).unwrap();
+        assert!(matches!(confirm(first), Err(ProviderError::FinalizedBlockNotFound)));
     }
 
     #[test]

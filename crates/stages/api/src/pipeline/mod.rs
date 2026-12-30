@@ -1,3 +1,5 @@
+mod guard;
+pub use guard::BackfillRequest;
 mod ctrl;
 mod event;
 pub use crate::pipeline::ctrl::ControlFlow;
@@ -68,6 +70,7 @@ pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError
 ///
 /// The [`DefaultStages`](crate::sets::DefaultStages) are used to fully sync reth.
 pub struct Pipeline<N: ProviderNodeTypes> {
+    guard: Option<guard::Run>,
     /// Provider factory.
     provider_factory: ProviderFactory<N>,
     /// All configured stages in the order they will be executed.
@@ -100,6 +103,12 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     pub fn builder() -> PipelineBuilder<<ProviderFactory<N> as DatabaseProviderFactory>::ProviderRW>
     {
         PipelineBuilder::default()
+    }
+
+    /// Origin of a detached-head search in the current sync pass. Only a successful
+    /// unwind returned by `run_backfill` confirms its commit and checkpoint checks.
+    pub const fn attachment_from(&self) -> Option<BlockNumber> {
+        self.progress.attachment_from
     }
 
     /// Return the minimum block number achieved by
@@ -151,13 +160,28 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// Consume the pipeline and run it until it reaches the provided tip, if set. Return the
     /// pipeline and its result as a future.
     #[track_caller]
-    pub fn run_as_fut(mut self, target: Option<PipelineTarget>) -> PipelineFut<N> {
+    pub fn run_as_fut(self, target: Option<PipelineTarget>) -> PipelineFut<N> {
+        self.run_backfill(target.map(Into::into))
+    }
+
+    /// Runs a single pass. Sync requests share recovery, the local floor and completion checks.
+    /// Explicit unwinds are reserved for maintenance, never for a remote sync target.
+    pub fn run_backfill(mut self, request: Option<BackfillRequest>) -> PipelineFut<N> {
         let _ = self.register_metrics();
         Box::pin(async move {
             // NOTE: the tip should only be None if we are in continuous sync mode.
-            if let Some(target) = target {
-                match target {
-                    PipelineTarget::Sync(tip) => self.set_tip(tip),
+            if let Some(req) = &request {
+                match req.target {
+                    PipelineTarget::Sync(tip) => match self.prepare_sync(req, tip) {
+                        Ok(Some(guard::DirectionToResume::Back(target))) => {
+                            let result = self
+                                .unwind(target, None)
+                                .map(|()| ControlFlow::Unwind { target, bad_block: None });
+                            return self.release(result);
+                        }
+                        Ok(_) => self.set_tip(tip),
+                        Err(e) => return (self, Err(e)),
+                    },
                     PipelineTarget::Unwind(target) => {
                         if let Err(err) = self.move_to_static_files() {
                             return (self, Err(err.into()))
@@ -173,8 +197,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             }
 
             let result = self.run_loop().await;
-            trace!(target: "sync::pipeline", ?target, ?result, "Pipeline finished");
-            (self, result)
+            trace!(target: "sync::pipeline", target_block = ?request.map(|req| req.target), ?result, "Pipeline finished");
+            self.release(result)
         })
     }
 
@@ -285,6 +309,16 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
                 ControlFlow::Continue { block_number } => self.progress.update(block_number),
                 ControlFlow::Unwind { target, bad_block } => {
+                    let target = if self.guard.is_some() {
+                        target.min(
+                            self.provider_factory
+                                .get_stage_checkpoint(StageId::Finish)?
+                                .unwrap_or_default()
+                                .block_number,
+                        )
+                    } else {
+                        target
+                    };
                     self.unwind(target, bad_block.as_ref().map(|block| block.block.number))?;
                     return Ok(ControlFlow::Unwind { target, bad_block })
                 }
@@ -353,6 +387,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         to: BlockNumber,
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
+        self.begin_unwind(to)?;
         // Add validation before starting unwind
         let (latest_block, prune_modes, checkpoints) = {
             let provider = self.provider_factory.provider()?;
@@ -404,9 +439,20 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 let input = UnwindInput { checkpoint, unwind_to: to, bad_block };
                 self.event_sender.notify(PipelineEvent::Unwind { stage_id, input });
 
+                if let Some(run) = self.guard {
+                    run.check(&provider_rw)?;
+                }
                 let output = stage.unwind(&provider_rw, input);
                 match output {
                     Ok(unwind_output) => {
+                        if self.guard.is_some() &&
+                            !(to..checkpoint.block_number)
+                                .contains(&unwind_output.checkpoint.block_number)
+                        {
+                            return Err(PipelineError::GuardRecoveryRequired(
+                                "stage exceeded unwind range",
+                            ));
+                        }
                         checkpoint = unwind_output.checkpoint;
                         info!(
                             target: "sync::pipeline",
@@ -458,6 +504,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                             ))?;
                         }
 
+                        if let Some(run) = &mut self.guard {
+                            run.check(&provider_rw)?;
+                            run.write(&provider_rw, stage_id, checkpoint.block_number)?;
+                        }
                         provider_rw.commit()?;
 
                         stage.post_unwind_commit()?;
@@ -486,7 +536,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         let stage_id = self.stage(stage_index).id();
         let mut made_progress = false;
         let target = self.max_block.or(previous_stage);
-
         loop {
             let prev_checkpoint = self.provider_factory.get_stage_checkpoint(stage_id)?;
 
@@ -521,7 +570,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 target,
             });
 
-            if let Err(err) = self.stage(stage_index).execute_ready(exec_input).await {
+            let result = self.stage(stage_index).execute_ready(exec_input).await;
+            if let Err(err) = result {
                 self.event_sender.notify(PipelineEvent::Error { stage_id });
                 match self.on_stage_error(stage_id, prev_checkpoint, err)? {
                     Some(ctrl) => return Ok(ctrl),
@@ -542,11 +592,18 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 target,
             });
 
+            if let Some(run) = self.guard {
+                run.check(&provider_rw)?;
+            }
             match self.stage(stage_index).execute(&provider_rw, exec_input) {
                 Ok(out @ ExecOutput { checkpoint, done }) => {
                     // Update stage checkpoint.
                     provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
 
+                    if let Some(run) = &mut self.guard {
+                        run.check(&provider_rw)?;
+                        run.write(&provider_rw, stage_id, checkpoint.block_number)?;
+                    }
                     // Commit processed data to the database.
                     provider_rw.commit()?;
 
@@ -600,6 +657,19 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         prev_checkpoint: Option<StageCheckpoint>,
         err: StageError,
     ) -> Result<Option<ControlFlow>, PipelineError> {
+        match &err {
+            StageError::HeaderMismatch(n) => {
+                warn!(target:"sync::pipeline", number=*n,"Authenticated header mismatch");
+                return Err(PipelineError::GuardRejected("authenticated header mismatch"));
+            }
+            StageError::GuardedHeadersStalled => {
+                return Err(PipelineError::GuardRejected("header download stalled"))
+            }
+            StageError::MissingStaticFileData { .. } if self.guard.is_some() => {
+                return Err(PipelineError::GuardRecoveryRequired("missing static file data"))
+            }
+            _ => {}
+        }
         if let StageError::DetachedHead { local_head, header, error } = err {
             warn!(target: "sync::pipeline", stage = %stage_id, ?local_head, ?header, %error, "Stage encountered detached head");
 
@@ -624,6 +694,14 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 )
                 .max(self.provider_factory.static_file_provider().genesis_block_number());
 
+            let unwind_to = if let Some(run) = self.guard {
+                let from = local_head.block.number;
+                let target = run.attachment(from, unwind_to)?;
+                self.progress.attachment_from = Some(from);
+                target
+            } else {
+                unwind_to
+            };
             self.last_detached_head_unwind_target = self.provider_factory.block_hash(unwind_to)?;
             Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: None }))
         } else if let StageError::Block { block, error } = err {
@@ -645,6 +723,14 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     // Only reset MerkleExecute checkpoint if MerkleExecute itself failed
                     if stage_id == StageId::MerkleExecute {
                         let provider_rw = self.provider_factory.database_provider_rw()?;
+                        if let Some(run) = self.guard {
+                            run.check(&provider_rw)?;
+                            if prev_checkpoint.unwrap_or_default().block_number < run.floor.number {
+                                return Err(PipelineError::GuardRecoveryRequired(
+                                    "merkle checkpoint below finalized",
+                                ));
+                            }
+                        }
                         provider_rw
                             .save_stage_checkpoint_progress(StageId::MerkleExecute, vec![])?;
                         provider_rw.save_stage_checkpoint(

@@ -21,6 +21,7 @@ pub mod test_utils;
 mod util;
 
 pub use crate::metrics::*;
+pub use alloy_eips::BlockNumHash;
 pub use error::*;
 pub use pipeline::*;
 pub use stage::*;

@@ -21,6 +21,7 @@ use reth_chain_state::{
     CanonicalInMemoryState, ExecutedBlock, ExecutionTimingStats, NewCanonicalChain,
 };
 use reth_consensus::{Consensus, FullConsensus};
+use reth_db::tables::ChainStateKey;
 use reth_engine_primitives::{
     BeaconEngineMessage, ConsensusEngineEvent, ExecutionPayload, ForkchoiceStateTracker,
     NewPayloadTimings, OnForkChoiceUpdated, SlowBlockInfo, TotalDifficultyError,
@@ -35,12 +36,12 @@ use reth_primitives_traits::{
 };
 use reth_provider::{
     BalProvider, BlockExecutionOutput, BlockExecutionResult, BlockReader, ChangeSetReader,
-    DatabaseProviderFactory, ProviderError, PruneCheckpointReader, SaveBlocksInput,
+    DatabaseProviderFactory, HeaderProvider, ProviderError, PruneCheckpointReader, SaveBlocksInput,
     StageCheckpointReader, StateProviderFactory, StateReader, StorageChangeSetReader,
     StorageSettingsCache, TransactionVariant,
 };
 use reth_revm::database::StateProviderDatabase;
-use reth_stages_api::ControlFlow;
+use reth_stages_api::{BackfillRequest, ControlFlow};
 use reth_storage_overlay::OverlayManager;
 use reth_tasks::{spawn_os_thread, utils::increase_thread_priority};
 use reth_trie::{HashedPostState, KeccakKeyHasher, SortedTrieData};
@@ -301,6 +302,8 @@ where
     persistence_state: PersistenceState,
     /// Flag indicating the state of the node's backfill synchronization process.
     backfill_sync_state: BackfillSyncState,
+    /// The sender is the lease identity and lives until reconciliation completes.
+    range_owner: Option<oneshot::Sender<crate::engine::BackfillResponse>>,
     /// Keeps track of the state of the canonical chain that isn't persisted yet.
     /// This is intended to be accessed from external sources, such as rpc.
     canonical_in_memory_state: CanonicalInMemoryState<N>,
@@ -407,6 +410,7 @@ where
             persistence,
             persistence_state,
             backfill_sync_state: BackfillSyncState::Idle,
+            range_owner: None,
             state,
             canonical_in_memory_state,
             payload_builder,
@@ -1237,7 +1241,7 @@ where
             // must follow them. A run awaiting revalidation has not started and reads the latest
             // forkchoice when it does.
             if self.backfill_sync_state.is_pending() || self.backfill_sync_state.is_active() {
-                self.send_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateTarget(
+                self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateTarget(
                     state.head_block_hash,
                 )));
                 self.forward_finalized(state.finalized_block_hash);
@@ -1496,8 +1500,7 @@ where
                 self.remove_blocks(new_tip_num)
             } else if self.backfill_sync_state.is_pending_revalidation() &&
                 !payload_build_active &&
-                self.persistence_state.last_state_trie_persisted_block !=
-                    self.persistence_state.last_persisted_block
+                self.backfill_needs_persistence()
             {
                 let Some(input) = self.get_save_blocks_input(PersistTarget::Persisted) else {
                     return Err(AdvancePersistenceError::StateTrieCatchupUnavailable)
@@ -1637,13 +1640,36 @@ where
                     debug!(target: "engine::tree", "received backfill sync started event");
                     self.backfill_sync_state = BackfillSyncState::Active;
                 }
-                FromOrchestrator::BackfillSyncFinished(ctrl) => {
-                    self.on_backfill_sync_finished(ctrl)?;
+                FromOrchestrator::BackfillSyncFinished(ctrl, attachment_from) => {
+                    self.on_backfill_sync_finished(ctrl.clone())?;
+                    if let Some(owner) = self.range_owner.take() {
+                        // An execution error can also unwind without a confirmed bad block.
+                        let answer = match ctrl {
+                            ControlFlow::Unwind { bad_block: None, .. }
+                                if attachment_from.is_none() =>
+                            {
+                                Err("non-attachment unwind")
+                            }
+                            _ => Ok(ctrl),
+                        };
+                        let _ = owner.send(answer);
+                    }
+                }
+                FromOrchestrator::Declined(reason) => {
+                    self.backfill_sync_state = BackfillSyncState::Idle;
+                    if let Some(owner) = self.range_owner.take() {
+                        let _ = owner.send(Err(reason));
+                    }
                 }
                 FromOrchestrator::Terminate { tx } => {
                     debug!(target: "engine::tree", "received terminate request");
                     trace!(target: "engine::tree", "finishing termination, persisting remaining blocks");
-                    if let Err(err) = self.persist_until_complete() {
+                    // Once dispatched, pipeline checkpoints own the disk view. The tree still
+                    // holds the pre-backfill branch until BackfillSyncFinished is processed.
+                    if self.backfill_sync_state.is_pending() || self.backfill_sync_state.is_active()
+                    {
+                        debug!(target: "engine::tree", "Leaving backfill checkpoints for recovery");
+                    } else if let Err(err) = self.persist_until_complete() {
                         error!(target: "engine::tree", %err, "Termination failed");
                     }
                     return Ok(ops::ControlFlow::Break(tx))
@@ -1667,6 +1693,14 @@ where
                         let result = self.on_local_block(payload, state, expected_head)?;
                         if tx.send(result).is_err() {
                             debug!(target: "engine::tree", "Local block result receiver dropped; queued mutation was not cancelled");
+                        }
+                    }
+                    EngineApiRequest::Backfill { request, tx } => {
+                        if !self.backfill_sync_state.is_idle() || self.range_owner.is_some() {
+                            let _ = tx.send(Err("engine busy"));
+                        } else if !tx.is_closed() {
+                            self.range_owner = Some(tx);
+                            self.on_backfill_action(BackfillAction::Start(request))?;
                         }
                     }
                     EngineApiRequest::IsBlockKnown { hash, tx } => {
@@ -2023,19 +2057,54 @@ where
         // backfill height is the block number that the backfill finished at
         let Some(backfill_height) = backfill_height else { return Ok(()) };
 
-        // state house keeping after backfill sync
-        // remove all executed blocks below the backfill height
-        //
-        // We set the `finalized_num` to `Some(backfill_height)` to ensure we remove all state
-        // before that
-        let Some(backfill_num_hash) = self
-            .provider
-            .block_hash(backfill_height)?
-            .map(|hash| BlockNumHash { hash, number: backfill_height })
-        else {
+        // The in-memory provider can still resolve a different fork at this height.
+        let db = self.provider.database_provider_ro()?;
+        if self.range_owner.is_some() &&
+            db.get_stage_checkpoint(reth_stages_api::StageId::Finish)?.map(|cp| cp.block_number) !=
+                Some(backfill_height)
+        {
+            return Err(ProviderError::StateForNumberNotFound(backfill_height).into())
+        }
+        let Some(new_head) = db.sealed_header(backfill_height)? else {
+            if self.range_owner.is_some() {
+                return Err(ProviderError::HeaderNotFound(backfill_height.into()).into())
+            }
             debug!(target: "engine::tree", ?ctrl, "Backfill block not found");
             return Ok(())
         };
+        let backfill_num_hash = new_head.num_hash();
+        // The old branch can be entirely in memory, even after a forward-only run.
+        // Compare hashes against this database snapshot before publishing any changes.
+        let finalized = self.canonical_in_memory_state.get_finalized_header();
+        if let Some(point) = finalized.as_ref().map(|header| header.num_hash()) &&
+            (point.number > backfill_height ||
+                db.sealed_header(point.number)?.map(|h| h.hash()) != Some(point.hash))
+        {
+            return Err(ProviderError::FinalizedBlockNotFound.into())
+        }
+        let safe = self.canonical_in_memory_state.get_safe_num_hash();
+        let repair = match safe {
+            Some(point) => {
+                point.number > backfill_height ||
+                    finalized.as_ref().is_some_and(|f| point.number < f.number()) ||
+                    db.sealed_header(point.number)?.map(|h| h.hash()) != Some(point.hash)
+            }
+            None => finalized.is_some(),
+        };
+        let fallback = if repair {
+            match finalized {
+                Some(header) => Some(header),
+                None => Some(db.sealed_header(0)?.ok_or(ProviderError::SafeBlockNotFound)?),
+            }
+        } else {
+            None
+        };
+        drop(db);
+        if let Some(header) = fallback {
+            self.persistence
+                .reconcile_chain_state(ChainStateKey::LastSafeBlock, header.num_hash())?;
+            self.canonical_in_memory_state.set_safe(header);
+        }
 
         if ctrl.is_unwind() {
             // the node reset so we need to clear everything above that height so that backfill
@@ -2060,21 +2129,16 @@ where
         // the canonical chain
         self.canonical_in_memory_state.clear_state();
 
-        if let Ok(Some(new_head)) = self.provider.sealed_header(backfill_height) {
-            // update the tracked chain height, after backfill sync both the canonical height and
-            // persisted height are the same
-            self.state.tree_state.set_canonical_head(new_head.num_hash());
-            self.persistence_state.finish(new_head.num_hash(), new_head.num_hash());
+        self.state.tree_state.set_canonical_head(backfill_num_hash);
+        self.persistence_state.finish(backfill_num_hash, backfill_num_hash);
+        self.canonical_in_memory_state.set_canonical_head(new_head);
 
-            // update the tracked canonical head
-            self.canonical_in_memory_state.set_canonical_head(new_head);
-
-            // If the pipeline reached the head of the syncing FCU, apply its safe and finalized
-            // blocks now that the head is canonical. An unwind must wait for a new FCU because the
-            // supplied sync target may have been invalidated.
-            if !ctrl.is_unwind() {
-                self.on_canonicalized_sync_target(backfill_num_hash.hash);
-            }
+        // A certified range does not complete a previously received FCU.
+        if self.range_owner.is_some() {
+            return Ok(())
+        }
+        if !ctrl.is_unwind() {
+            self.on_canonicalized_sync_target(backfill_num_hash.hash);
         }
 
         // check if we need to run backfill again by comparing the most recent backfill target
@@ -2107,9 +2171,7 @@ where
             })
         {
             // request another backfill run
-            self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::Start(
-                backfill_target.into(),
-            )));
+            self.on_backfill_action(BackfillAction::Start(backfill_target.into()))?;
             return Ok(())
         };
 
@@ -2241,7 +2303,7 @@ where
                 }
             },
             TreeEvent::BackfillAction(action) => {
-                self.emit_event(EngineApiEvent::BackfillAction(action));
+                self.on_backfill_action(action)?;
             }
             TreeEvent::Download(action) => {
                 self.emit_event(EngineApiEvent::Download(action));
@@ -2261,7 +2323,7 @@ where
         let threshold = self.config.slow_block_threshold();
         let check_slow = commit_duration.is_some() && threshold.is_some();
 
-        // Two-pass: collect keys first because emit_event borrows &mut self.
+        // Collect the keys before removing entries and emitting slow-block events.
         let keys_to_remove: Vec<B256> = self
             .execution_timing_stats
             .iter()
@@ -2290,7 +2352,15 @@ where
 
     /// Re-evaluates whether a deferred backfill is still required after persistence catches up.
     fn revalidate_pending_backfill(&mut self) -> ProviderResult<()> {
-        debug_assert!(self.backfill_sync_state.is_pending_revalidation());
+        let BackfillSyncState::PendingRevalidation(request) =
+            std::mem::take(&mut self.backfill_sync_state)
+        else {
+            unreachable!("only pending requests can be revalidated")
+        };
+        if self.range_owner.is_some() {
+            // A certified target cannot be replaced by an intervening forkchoice update.
+            return self.dispatch_backfill_action(*request);
+        }
 
         let sync_target_state = self.state.forkchoice_state_tracker.sync_target_state();
         let backfill_target = if let Some(state) = sync_target_state {
@@ -2315,11 +2385,9 @@ where
         };
 
         if let Some(target) = backfill_target {
-            self.dispatch_backfill_action(BackfillAction::Start(target.into()));
-            return Ok(())
+            return self.dispatch_backfill_action(target.into());
         }
 
-        self.backfill_sync_state = BackfillSyncState::Idle;
         debug!(target: "engine::tree", "dropping deferred backfill after re-evaluation");
 
         // The target may have changed while persistence was draining. Resume the live-sync
@@ -2328,29 +2396,24 @@ where
             state.head_block_hash != self.state.tree_state.canonical_block_hash()
         {
             let target = self.lowest_buffered_ancestor_or(state.head_block_hash);
-            self.send_event(EngineApiEvent::Download(DownloadRequest::single_block(target)));
+            self.emit_event(EngineApiEvent::Download(DownloadRequest::single_block(target)));
         }
 
         Ok(())
     }
 
-    /// Emits an outgoing event to the engine.
-    fn emit_event(&mut self, event: impl Into<EngineApiEvent<N>>) {
-        let event = event.into();
-
-        if let EngineApiEvent::BackfillAction(action) = event {
+    /// Drain readers and writers before giving the pipeline ownership of the database.
+    fn on_backfill_action(&mut self, action: BackfillAction) -> ProviderResult<()> {
+        if let BackfillAction::Start(request) = action {
             debug_assert_eq!(
                 self.backfill_sync_state,
                 BackfillSyncState::Idle,
                 "backfill action should only be emitted when backfill is idle"
             );
 
-            let persistence_in_progress = self.persistence_state.in_progress();
-            let state_trie_needs_catchup = self.persistence_state.last_state_trie_persisted_block !=
-                self.persistence_state.last_persisted_block;
             if self.payload_builds.is_active() ||
-                persistence_in_progress ||
-                state_trie_needs_catchup
+                self.persistence_state.in_progress() ||
+                self.backfill_needs_persistence()
             {
                 // Backfill can remove the same in-memory blocks as an active payload job or a
                 // persistence task. Enter pending mode to prevent new payload jobs and
@@ -2364,19 +2427,54 @@ where
                         .number,
                     "deferring backfill until persistence and payload jobs drain"
                 );
-                self.backfill_sync_state = BackfillSyncState::PendingRevalidation;
-                return
+                self.backfill_sync_state =
+                    BackfillSyncState::PendingRevalidation(Box::new(request));
+                return Ok(());
             }
 
-            self.dispatch_backfill_action(action);
-            return
+            return self.dispatch_backfill_action(request);
         }
 
-        self.send_event(event);
+        self.emit_event(EngineApiEvent::BackfillAction(action));
+        Ok(())
     }
 
     /// Dispatches a validated backfill action to the orchestrator.
-    fn dispatch_backfill_action(&mut self, action: BackfillAction) {
+    fn dispatch_backfill_action(&mut self, mut request: BackfillRequest) -> ProviderResult<()> {
+        let floor =
+            self.canonical_in_memory_state.get_finalized_num_hash().filter(|f| f.number > 0);
+        // A forkchoice update may advance only Finalized, leaving no blocks to save.
+        // Confirm the tree's local point even if the caller's proof is already stale.
+        if let Some(point) = floor {
+            self.persistence.reconcile_chain_state(ChainStateKey::LastFinalizedBlock, point)?;
+        }
+        if let Some(owner) = &self.range_owner {
+            let rejection = if owner.is_closed() {
+                Some("request cancelled")
+            } else if floor.is_none() || floor != request.floor {
+                Some("stale floor")
+            } else if request.verified_target().is_none_or(|t| {
+                t.hash.is_zero() || t.number <= self.state.tree_state.current_canonical_head.number
+            }) {
+                Some("invalid target")
+            } else if request
+                .samples
+                .iter()
+                .any(|p| self.state.invalid_headers.get(&p.hash).is_some())
+            {
+                Some("known invalid sample")
+            } else {
+                None
+            };
+            if let Some(reason) = rejection {
+                self.backfill_sync_state = BackfillSyncState::Idle;
+                if let Some(owner) = self.range_owner.take() {
+                    let _ = owner.send(Err(reason));
+                }
+                return Ok(());
+            }
+        }
+        request.floor = floor;
         debug_assert!(
             self.backfill_sync_state.is_idle() ||
                 self.backfill_sync_state.is_pending_revalidation(),
@@ -2390,31 +2488,48 @@ where
             self.forward_finalized(state.finalized_block_hash);
         }
         debug!(target: "engine::tree", "emitting backfill action event");
-        self.send_event(EngineApiEvent::BackfillAction(action));
+        self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::Start(request)));
+        Ok(())
     }
 
     // Forwards `finalized` to the backfill unless the forkchoice leaves it unset.
     fn forward_finalized(&self, finalized: B256) {
         if !finalized.is_zero() {
-            self.send_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(
+            self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(
                 finalized,
             )));
         }
     }
 
     /// Sends an event to the orchestrator.
-    fn send_event(&self, event: EngineApiEvent<N>) {
-        let _ = self.outgoing.send(event).inspect_err(
+    fn emit_event(&self, event: impl Into<EngineApiEvent<N>>) {
+        let _ = self.outgoing.send(event.into()).inspect_err(
             |err| error!(target: "engine::tree", "Failed to send internal event: {err:?}"),
         );
+    }
+
+    /// Make locally accepted finality durable even if the normal threshold has not fired.
+    /// A remote forkchoice target is never a persistence boundary.
+    fn backfill_persistence_tip(&self) -> u64 {
+        let persisted = self.persistence_state.last_persisted_block.number;
+        self.canonical_in_memory_state
+            .get_finalized_num_hash()
+            .map_or(persisted, |f| persisted.max(f.number))
+    }
+
+    fn backfill_needs_persistence(&self) -> bool {
+        self.persistence_state.last_state_trie_persisted_block !=
+            self.persistence_state.last_persisted_block ||
+            self.backfill_persistence_tip() > self.persistence_state.last_persisted_block.number
     }
 
     /// Returns the blocks and frontiers for the next persistence cycle, if one should start.
     ///
     /// Threshold persistence honors the normal scheduling gates and retains the configured
     /// in-memory block buffer. Persisted-target persistence catches the state/trie frontier up to
-    /// the existing database tip. Head persistence bypasses those gates during shutdown and
-    /// returns `None` once both persistence frontiers have reached the canonical head.
+    /// the database tip or newer local finality. Head persistence bypasses those gates during
+    /// shutdown and returns `None` once both persistence frontiers have reached the canonical
+    /// head.
     fn get_save_blocks_input(&self, target: PersistTarget) -> Option<SaveBlocksInput<N>> {
         // We will calculate the state root using the database, so we need to be sure there are no
         // changes
@@ -2431,7 +2546,8 @@ where
                 // runs while backfill is pending and bypasses the normal threshold gates.
                 debug_assert!(self.backfill_sync_state.is_pending_revalidation());
                 debug_assert!(!self.payload_builds.is_active());
-                (prev_db_tip, prev_db_tip)
+                let tip = self.backfill_persistence_tip();
+                (tip, tip)
             }
             PersistTarget::Threshold => {
                 if (self.config.suppress_persistence_during_build() &&
@@ -4031,7 +4147,7 @@ enum PersistTarget {
     Threshold,
     /// Persist all blocks up to and including the canonical head.
     Head,
-    /// Persist state/trie updates through the persisted block frontier.
+    /// Persist state/trie updates through the database tip or newer local finality.
     Persisted,
 }
 

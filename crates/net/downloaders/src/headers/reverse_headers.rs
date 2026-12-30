@@ -730,6 +730,12 @@ where
 {
     type Header = H::Header;
 
+    fn discard_pending(&mut self) {
+        self.sync_target_request.take();
+        self.clear();
+        self.reset();
+    }
+
     fn update_local_head(&mut self, head: SealedHeader<H::Header>) {
         // ensure we're only yielding headers that are in range and follow the current local head.
         while self

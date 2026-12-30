@@ -459,7 +459,7 @@ impl TestHarness {
         self
     }
 
-    const fn with_backfill_state(mut self, state: BackfillSyncState) -> Self {
+    fn with_backfill_state(mut self, state: BackfillSyncState) -> Self {
         self.tree.backfill_sync_state = state;
         self
     }
@@ -981,7 +981,7 @@ fn backfill_action_waits_while_payload_build_is_active() {
     let (mut test_harness, _, action) = deferred_backfill_harness();
     let payload_build = test_harness.tree.payload_builds.acquire();
 
-    test_harness.tree.emit_event(EngineApiEvent::BackfillAction(action.clone()));
+    test_harness.tree.on_backfill_action(action.clone()).unwrap();
     assert!(test_harness.tree.backfill_sync_state.is_pending_revalidation());
     assert!(test_harness.from_tree_rx.try_recv().is_err());
 
@@ -1025,7 +1025,8 @@ fn forkchoice_notifies_active_backfill_of_a_new_head() {
 #[test]
 fn forkchoice_does_not_notify_a_backfill_awaiting_revalidation() {
     let mut harness = TestHarness::with_config(MAINNET.clone(), TreeConfig::default());
-    harness.tree.backfill_sync_state = BackfillSyncState::PendingRevalidation;
+    harness.tree.backfill_sync_state =
+        BackfillSyncState::PendingRevalidation(Box::new(B256::ZERO.into()));
     let state = ForkchoiceState {
         head_block_hash: B256::repeat_byte(0x42),
         safe_block_hash: B256::ZERO,
@@ -1064,7 +1065,7 @@ fn backfill_action_catches_up_state_trie_before_starting_pipeline() {
     test_harness.tree.persistence_state.last_state_trie_persisted_block = state_trie_tip;
     test_harness.tree.persistence_state.last_persisted_block = database_tip;
 
-    test_harness.tree.emit_event(EngineApiEvent::BackfillAction(action.clone()));
+    test_harness.tree.on_backfill_action(action.clone()).unwrap();
 
     assert!(test_harness.tree.backfill_sync_state.is_pending_revalidation());
     assert!(test_harness.from_tree_rx.try_recv().is_err());
@@ -1118,7 +1119,7 @@ fn deferred_backfill_is_dropped_when_target_becomes_local() {
     test_harness.tree.persistence_state.last_state_trie_persisted_block = state_trie_tip;
     test_harness.tree.persistence_state.last_persisted_block = database_tip;
 
-    test_harness.tree.emit_event(EngineApiEvent::BackfillAction(action));
+    test_harness.tree.on_backfill_action(action).unwrap();
     assert!(test_harness.tree.backfill_sync_state.is_pending_revalidation());
 
     // A newer FCU points at the local head while persistence is draining. Re-evaluation must use
@@ -1147,7 +1148,7 @@ fn deferred_backfill_uses_latest_sync_target() {
     test_harness.tree.persistence_state.last_state_trie_persisted_block =
         blocks[2].recovered_block().num_hash();
     test_harness.tree.persistence_state.last_persisted_block = database_tip;
-    test_harness.tree.emit_event(EngineApiEvent::BackfillAction(original_action.clone()));
+    test_harness.tree.on_backfill_action(original_action.clone()).unwrap();
 
     let newer_chain = test_harness
         .block_builder
@@ -1172,7 +1173,7 @@ fn deferred_backfill_uses_latest_sync_target() {
     let EngineApiEvent::BackfillAction(BackfillAction::Start(target)) = emitted else {
         panic!("expected backfill action, got {emitted:?}")
     };
-    assert_eq!(target.sync_target(), Some(newer_target_hash));
+    assert_eq!(target.target.sync_target(), Some(newer_target_hash));
     assert_ne!(BackfillAction::Start(target), original_action);
 }
 
@@ -1184,7 +1185,7 @@ fn backfill_request_is_preserved_while_persistence_is_in_flight() {
     let (persistence_tx, persistence_rx) = crossbeam_channel::bounded(1);
     test_harness.tree.persistence_state.start_save(database_tip, persistence_rx);
 
-    test_harness.tree.emit_event(EngineApiEvent::BackfillAction(action.clone()));
+    test_harness.tree.on_backfill_action(action.clone()).unwrap();
 
     assert!(test_harness.tree.backfill_sync_state.is_pending_revalidation());
     assert!(test_harness.from_tree_rx.try_recv().is_err());
@@ -1224,6 +1225,52 @@ fn backfill_request_is_preserved_while_persistence_is_in_flight() {
 }
 
 #[test]
+fn backfill_waits_for_marker_commit_and_propagates_write_failure() {
+    for fail in [false, true] {
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..3).collect();
+        let mut h = TestHarness::new(MAINNET.clone()).with_blocks(blocks);
+        let finalized = h.blocks[0].recovered_block().clone_sealed_header();
+        let floor = finalized.num_hash();
+        h.tree.canonical_in_memory_state.set_finalized(finalized);
+        let tip = h.blocks[1].recovered_block().num_hash();
+        h.tree.persistence_state.last_persisted_block = tip;
+        h.tree.persistence_state.last_state_trie_persisted_block = tip;
+
+        // Exercise ordinary forkchoice backfill without a proof owner.
+        let worker = std::thread::spawn(move || {
+            h.tree.on_backfill_action(BackfillAction::Start(B256::ZERO.into()))
+        });
+        let action = h.action_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let PersistenceAction::ReconcileChainState(ChainStateKey::LastFinalizedBlock, point, tx) =
+            action
+        else {
+            panic!("expected finalized confirmation")
+        };
+        assert_eq!(point, floor);
+        assert!(h.from_tree_rx.try_recv().is_err());
+        if fail {
+            tx.send(Err(ProviderError::other(std::io::Error::other("marker write failed"))))
+                .unwrap();
+            assert!(worker
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("marker write failed"));
+            assert!(h.from_tree_rx.try_recv().is_err());
+        } else {
+            tx.send(Ok(())).unwrap();
+            worker.join().unwrap().unwrap();
+            assert_matches!(
+                h.from_tree_rx.try_recv().unwrap(),
+                EngineApiEvent::BackfillAction(BackfillAction::Start(request))
+                    if request.floor == Some(floor)
+            );
+        }
+    }
+}
+
+#[test]
 fn a_backfill_starts_with_the_latest_finalized_block() {
     let mut harness = TestHarness::with_config(MAINNET.clone(), TreeConfig::default());
     let finalized = B256::repeat_byte(0x41);
@@ -1234,7 +1281,7 @@ fn a_backfill_starts_with_the_latest_finalized_block() {
     };
     harness.tree.state.forkchoice_state_tracker.set_latest(state, ForkchoiceStatus::Syncing);
 
-    harness.tree.dispatch_backfill_action(BackfillAction::Start(B256::ZERO.into()));
+    harness.tree.dispatch_backfill_action(B256::ZERO.into()).unwrap();
 
     assert!(matches!(
         harness.from_tree_rx.try_recv().unwrap(),
@@ -1970,12 +2017,14 @@ async fn test_engine_tree_live_sync_transition_required_blocks_requested() {
 
     // create event for backfill finished
     let backfill_finished_block_number = DEFAULT_BACKFILL_RUN_THRESHOLD + 1;
-    let backfill_finished = FromOrchestrator::BackfillSyncFinished(ControlFlow::Continue {
-        block_number: backfill_finished_block_number,
-    });
+    let backfill_finished = FromOrchestrator::BackfillSyncFinished(
+        ControlFlow::Continue { block_number: backfill_finished_block_number },
+        None,
+    );
 
     let backfill_tip_block = main_chain[(backfill_finished_block_number - 1) as usize].clone();
     // add block to mock provider to enable persistence clean up.
+    test_harness.provider.enable_database_provider();
     test_harness.provider.add_block(backfill_tip_block.hash(), backfill_tip_block.into_block());
     let _ = test_harness.tree.on_engine_message(FromEngine::Event(backfill_finished)).unwrap();
 
@@ -3402,6 +3451,7 @@ fn backfill_unwind_only_caches_confirmed_invalid_blocks() {
         let bad_block = confirmed_invalid
             .then(|| Box::new(BlockWithParent { block: old_head, parent: target.hash }));
 
+        harness.provider.enable_database_provider();
         harness
             .tree
             .on_backfill_sync_finished(ControlFlow::Unwind { target: target.number, bad_block })
@@ -3444,6 +3494,7 @@ fn test_backfill_reaching_sync_target_head_updates_finalized() {
         .forkchoice_state_tracker
         .set_latest(fcu_state, ForkchoiceStatus::Syncing);
 
+    test_harness.provider.enable_database_provider();
     test_harness
         .tree
         .on_backfill_sync_finished(ControlFlow::Continue { block_number: sync_target.number })
@@ -3568,7 +3619,7 @@ fn test_on_disconnected_downloaded_block_opstack_targets_head() {
     match event {
         Some(TreeEvent::BackfillAction(BackfillAction::Start(target))) => {
             assert_eq!(
-                target.sync_target(),
+                target.target.sync_target(),
                 Some(head_hash),
                 "OP Stack backfill should target head, not finalized"
             );
@@ -3609,7 +3660,7 @@ fn test_on_disconnected_downloaded_block_eth_targets_finalized() {
     match event {
         Some(TreeEvent::BackfillAction(BackfillAction::Start(target))) => {
             assert_eq!(
-                target.sync_target(),
+                target.target.sync_target(),
                 Some(finalized_hash),
                 "Ethereum backfill should target finalized"
             );
@@ -3649,7 +3700,7 @@ fn test_on_disconnected_downloaded_block_eth_zero_finalized_targets_head() {
     match event {
         Some(TreeEvent::BackfillAction(BackfillAction::Start(target))) => {
             assert_eq!(
-                target.sync_target(),
+                target.target.sync_target(),
                 Some(head_hash),
                 "Ethereum optimistic backfill should target head when finalized is zero"
             );
@@ -3705,10 +3756,12 @@ async fn assert_post_backfill_recheck_uses_threshold(
     // Simulate backfill finishing with a gap larger than the default threshold.
     let backfill_finished_block_number = DEFAULT_BACKFILL_RUN_THRESHOLD + 1;
     let backfill_tip_block = main_chain[(backfill_finished_block_number - 1) as usize].clone();
+    test_harness.provider.enable_database_provider();
     test_harness.provider.add_block(backfill_tip_block.hash(), backfill_tip_block.into_block());
-    let backfill_finished = FromOrchestrator::BackfillSyncFinished(ControlFlow::Continue {
-        block_number: backfill_finished_block_number,
-    });
+    let backfill_finished = FromOrchestrator::BackfillSyncFinished(
+        ControlFlow::Continue { block_number: backfill_finished_block_number },
+        None,
+    );
     let _ = test_harness.tree.on_engine_message(FromEngine::Event(backfill_finished)).unwrap();
 
     if expect_backfill {
@@ -3720,7 +3773,7 @@ async fn assert_post_backfill_recheck_uses_threshold(
             if expect_backfill =>
         {
             assert_eq!(
-                emitted_target.sync_target(),
+                emitted_target.target.sync_target(),
                 Some(target_hash),
                 "post-backfill recheck should retrigger backfill to the buffered target"
             );
@@ -3789,7 +3842,7 @@ fn test_backfill_threshold_above_header_limit_triggers_backfill() {
             _ => assert!(matches!(
                 event,
                 Some(TreeEvent::BackfillAction(BackfillAction::Start(target)))
-                    if target.sync_target() == Some(target_hash)
+                    if target.target.sync_target() == Some(target_hash)
             )),
         }
     }
@@ -4129,7 +4182,7 @@ fn local_combined_backfill_preserves_fcu_events_and_finalized_floor() {
     for backfill in [
         BackfillSyncState::Active,
         BackfillSyncState::Pending,
-        BackfillSyncState::PendingRevalidation,
+        BackfillSyncState::PendingRevalidation(Box::new(B256::ZERO.into())),
     ] {
         let mut builder = TestBlockBuilder::eth();
         let blocks: Vec<_> = builder.get_executed_blocks(1..4).collect();
@@ -4641,4 +4694,66 @@ async fn import_forkchoice_preserves_finality_while_advancing_head() {
     assert_eq!(h.tree.state.tree_state.canonical_block_hash(), head);
     assert_eq!(h.tree.canonical_in_memory_state.get_finalized_num_hash(), Some(floor.num_hash()));
     assert_eq!(h.tree.canonical_in_memory_state.get_safe_num_hash(), Some(floor.num_hash()));
+}
+
+#[test]
+fn backfill_rejects_finalized_hash_conflict_before_changing_head() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let blocks = harness.block_builder.get_executed_blocks(0..4).collect();
+    harness = harness.with_blocks(blocks);
+    harness.provider.enable_database_provider();
+    let old_head = harness.tree.state.tree_state.current_canonical_head;
+    let state = &harness.tree.canonical_in_memory_state;
+    state.set_finalized(SealedHeader::seal_slow(alloy_consensus::Header {
+        number: 1,
+        extra_data: vec![1].into(),
+        ..Default::default()
+    }));
+    let result =
+        harness.tree.on_backfill_sync_finished(ControlFlow::Unwind { target: 2, bad_block: None });
+    assert!(matches!(
+        result,
+        Err(InsertBlockFatalError::Provider(ProviderError::FinalizedBlockNotFound))
+    ));
+    assert_eq!(harness.tree.state.tree_state.current_canonical_head, old_head);
+}
+
+#[test]
+fn backfill_reauthorizes_only_committed_detached_head_unwinds() {
+    for origin in [None, Some(5)] {
+        let mut harness = TestHarness::new(MAINNET.clone());
+        let blocks = harness.block_builder.get_executed_blocks(0..6).collect();
+        harness = harness.with_blocks(blocks);
+        harness.provider.enable_database_provider();
+        harness.provider.add_stage_checkpoint(
+            reth_stages_api::StageId::Finish,
+            reth_stages_api::StageCheckpoint::new(2),
+        );
+        let (tx, mut rx) = oneshot::channel();
+        harness.tree.range_owner = Some(tx);
+        let ctrl = ControlFlow::Unwind { target: 2, bad_block: None };
+        let event = FromOrchestrator::BackfillSyncFinished(ctrl.clone(), origin);
+        let _ = harness.tree.on_engine_message(FromEngine::Event(event)).unwrap();
+        assert_eq!(harness.tree.state.tree_state.current_canonical_head.number, 2);
+        assert_eq!(rx.try_recv().unwrap(), origin.map(|_| ctrl).ok_or("non-attachment unwind"));
+    }
+}
+
+#[test]
+fn backfill_preserves_a_canonical_safe_between_finality_and_head() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..5).collect();
+    let finalized = blocks[1].recovered_block().clone_sealed_header();
+    let safe = blocks[2].recovered_block().clone_sealed_header();
+    harness = harness.with_blocks(blocks);
+    harness.provider.enable_database_provider();
+    let state = harness.tree.canonical_in_memory_state.clone();
+    state.set_finalized(finalized.clone());
+    state.set_safe(safe.clone());
+    harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Unwind { target: 3, bad_block: None })
+        .unwrap();
+    assert_eq!(state.get_finalized_num_hash(), Some(finalized.num_hash()));
+    assert_eq!(state.get_safe_num_hash(), Some(safe.num_hash()));
 }

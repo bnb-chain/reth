@@ -3,6 +3,8 @@ use alloy_primitives::BlockNumber;
 
 #[derive(Debug, Default)]
 pub(crate) struct PipelineProgress {
+    /// Local header at the detached boundary in this pass. Reset by `prepare_sync`.
+    pub(crate) attachment_from: Option<BlockNumber>,
     /// Block number reached by the stage.
     pub(crate) block_number: Option<BlockNumber>,
     /// The maximum block number achieved by any stage during the execution of the pipeline.

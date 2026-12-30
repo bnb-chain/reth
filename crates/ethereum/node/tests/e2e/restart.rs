@@ -1,18 +1,25 @@
 //! Tests for stopping a node and starting it again on its datadir.
 
 use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
 use futures::TryStreamExt;
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{
+    node::Finality,
     wait::{poll_until, WAIT_TIMEOUT},
-    E2ETestSetupExt,
+    E2ETestSetupExt, NodeHelperType,
 };
+use reth_engine_tree::engine::{BackfillRequest, BackfillResponse, ControlFlow, EngineApiRequest};
 use reth_exex::ExExEvent;
 use reth_network::PeersInfo;
 use reth_node_ethereum::EthereumNode;
-use reth_provider::{BlockIdReader, BlockNumReader, DatabaseProviderFactory, HeaderProvider};
+use reth_provider::{
+    BlockIdReader, BlockNumReader, ChainStateBlockReader, DatabaseProviderFactory, HeaderProvider,
+    StageCheckpointReader,
+};
+use reth_stages_api::StageId;
 use reth_transaction_pool::TransactionPool;
 use std::{
     sync::{
@@ -253,7 +260,7 @@ async fn restart_applies_node_factory_and_builder_modifiers() -> eyre::Result<()
     tokio::time::timeout(WAIT_TIMEOUT, async {
         while let Some(chain) = committed_rx.recv().await {
             if chain.tip().hash() == hash {
-                return Ok(())
+                return Ok(());
             }
         }
         Err(eyre::eyre!("ExEx stopped before receiving block {hash}"))
@@ -279,5 +286,340 @@ async fn closed_external_engine_channel_keeps_node_running() -> eyre::Result<()>
     assert_eq!(node.block_hash(1), payload.block().hash());
     node.stop().await?;
 
+    Ok(())
+}
+
+async fn submit_backfill(
+    node: &NodeHelperType<EthereumNode>,
+    request: BackfillRequest,
+) -> eyre::Result<BackfillResponse> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    node.inner
+        .engine_api_tx
+        .as_ref()
+        .unwrap()
+        .send(EngineApiRequest::Backfill { request, tx })
+        .map_err(|_| eyre::eyre!("engine stopped"))?;
+    Ok(tokio::time::timeout(WAIT_TIMEOUT, rx).await??)
+}
+
+/// Diverge four blocks above a shared finalized block, restart between both unwinds,
+/// then execute the peer branch and reopen it. The peer's head is beyond the authorized tip.
+#[tokio::test]
+async fn checkpoint_backfill_restarts_between_unwinds() -> eyre::Result<()> {
+    check_restarts_between_unwinds(false).await
+}
+
+/// The peer and local chain share block two, but only block one is marked finalized on disk.
+#[tokio::test]
+async fn backfill_restarts_between_unwinds_with_a_new_finalized_marker() -> eyre::Result<()> {
+    check_restarts_between_unwinds(true).await
+}
+
+async fn check_restarts_between_unwinds(advance_finalized: bool) -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let (mut nodes, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_num_nodes(2)
+        .with_connect_nodes(false)
+        .with_restartable_nodes()
+        .with_tree_config_modifier(|config| {
+            config.with_persistence_threshold(0).with_memory_block_buffer_target(0)
+        })
+        .build()
+        .await?;
+    let mut node = nodes.pop().unwrap();
+    let mut peer = nodes.pop().unwrap();
+    let common = peer.advance_block().await?;
+    let mut timestamp = common.block().timestamp();
+    node.import_payload(common).await?;
+    node.set_finality(Finality::Keep);
+    if advance_finalized {
+        let second = peer.advance_block().await?;
+        timestamp = second.block().timestamp();
+        node.import_payload(second).await?;
+    }
+    let shared = if advance_finalized { 2 } else { 1 };
+    let floor = BlockNumHash::new(shared, node.block_hash(shared));
+    node.set_next_payload_timestamp(timestamp + 2)?;
+    let tx = wallet.account(0).transfer(Address::random(), U256::from(123)).await;
+    node.inject_and_advance(tx).await?;
+    node.advance_blocks(3).await?;
+    peer.advance_blocks(11 - shared).await?;
+    assert_ne!(node.block_hash(shared + 1), peer.block_hash(shared + 1));
+    node.wait_for_persisted_block(shared + 4).await?;
+    peer.wait_for_persisted_block(11).await?;
+    let target = BlockNumHash::new(10, peer.block_hash(10));
+    let request =
+        BackfillRequest { floor: Some(floor), target: target.hash.into(), samples: vec![target] };
+    for (before, after) in [(shared + 4, shared + 1), (shared + 1, shared), (shared, 10)] {
+        node = node.restart().await?;
+        if advance_finalized && before == shared + 4 {
+            // Same head, no block or trie work remains. The very first valid request
+            // must flush the marker and start unwinding without a stale retry.
+            assert!(node.update_forkchoice(floor.hash, node.block_hash(before)).await?.is_valid());
+            assert_eq!(
+                node.inner.provider.database_provider_ro()?.last_finalized_block_number()?,
+                Some(1)
+            );
+        }
+        assert_eq!(node.inner.provider.best_block_number()?, before);
+        assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+        assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+        poll_until("disconnect after restart", || async {
+            Ok((peer.inner.network.num_connected_peers() == 0).then_some(()))
+        })
+        .await?;
+        node.connect(&mut peer).await;
+        if !advance_finalized && before == shared + 4 {
+            let mut stale = request.clone();
+            stale.floor = Some(BlockNumHash::new(1, peer.block_hash(2)));
+            assert_eq!(submit_backfill(&node, stale).await?, Err("stale floor"));
+            let mut unauthorized = request.clone();
+            unauthorized.target = peer.block_hash(11).into();
+            assert_eq!(submit_backfill(&node, unauthorized).await?, Err("invalid target"));
+            assert_eq!(node.inner.provider.best_block_number()?, before);
+        }
+        if before == shared {
+            let mut mismatch = request.clone();
+            mismatch.samples.insert(0, BlockNumHash::new(4, peer.block_hash(5)));
+            assert_eq!(
+                submit_backfill(&node, mismatch).await?,
+                Err("authenticated header mismatch")
+            );
+            let db = node.inner.provider.database_provider_ro()?;
+            assert_eq!(db.get_stage_checkpoint(StageId::Headers)?.unwrap().block_number, before);
+        }
+        let flow = submit_backfill(&node, request.clone()).await?;
+        let expected = if after == 10 {
+            ControlFlow::Continue { block_number: after }
+        } else {
+            ControlFlow::Unwind { target: after, bad_block: None }
+        };
+        assert_eq!(flow, Ok(expected));
+        let db = node.inner.provider.database_provider_ro()?;
+        assert_eq!(db.last_finalized_block_number()?, Some(shared));
+        for id in [StageId::Headers, StageId::Execution, StageId::Finish] {
+            assert_eq!(db.get_stage_checkpoint(id)?.unwrap().block_number, after);
+        }
+        assert_eq!(node.inner.provider.best_block_number()?, after);
+        assert_eq!(node.block_hash(shared), floor.hash);
+        assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+        assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+    }
+    let node = node.restart().await?;
+    assert_eq!(node.inner.provider.best_block_number()?, 10);
+    assert_eq!(node.block_hash(10), target.hash);
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+    Ok(())
+}
+
+/// A masked trie must catch up without importing another local block or losing the original target.
+#[tokio::test]
+async fn backfill_drains_partial_trie_before_verified_target() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let (mut nodes, _) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_num_nodes(2)
+        .with_connect_nodes(false)
+        .with_restartable_nodes()
+        .build()
+        .await?;
+    let mut node = nodes.pop().unwrap();
+    let mut peer = nodes.pop().unwrap();
+    node.import_payload(peer.advance_block().await?).await?;
+    node.set_finality(Finality::Keep);
+    let floor = BlockNumHash::new(1, node.block_hash(1));
+    for _ in 0..50 {
+        node.import_payload(peer.advance_block().await?).await?;
+    }
+    node.wait_for_persisted_block(46).await?;
+    let finish =
+        node.inner.provider.database_provider_ro()?.get_stage_checkpoint(StageId::Finish)?.unwrap();
+    assert_eq!(finish.block_number, 46);
+    assert_eq!(finish.finish_stage_checkpoint().unwrap().partial_state_trie(), Some(16));
+    peer.advance_blocks(4).await?;
+    peer = peer.restart().await?;
+    node.connect(&mut peer).await;
+    let target = BlockNumHash::new(54, peer.block_hash(54));
+    let request =
+        BackfillRequest { floor: Some(floor), target: target.hash.into(), samples: vec![target] };
+    assert_eq!(
+        submit_backfill(&node, request).await?,
+        Ok(ControlFlow::Continue { block_number: 54 })
+    );
+    let node = node.restart().await?;
+    assert_eq!(node.inner.provider.best_block_number()?, 54);
+    assert_eq!(node.block_hash(54), target.hash);
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+    Ok(())
+}
+
+/// A proof based on an older, durable F must be reauthorized after persistence drains.
+#[tokio::test]
+async fn backfill_rechecks_finality_after_persistence() -> eyre::Result<()> {
+    let (mut nodes, _) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_num_nodes(2)
+        .with_connect_nodes(false)
+        .with_restartable_nodes()
+        .build()
+        .await?;
+    let mut node = nodes.pop().unwrap();
+    let mut peer = nodes.pop().unwrap();
+    node.import_payload(peer.advance_block().await?).await?;
+    node = node.restart().await?;
+    node.import_payload(peer.advance_block().await?).await?;
+    let floor = BlockNumHash::new(2, node.block_hash(2));
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+    assert_eq!(node.inner.provider.database_provider_ro()?.last_finalized_block_number()?, Some(1));
+    peer.advance_blocks(3).await?;
+    peer = peer.restart().await?;
+    node.connect(&mut peer).await;
+    let target = BlockNumHash::new(4, peer.block_hash(4));
+    let mut request = BackfillRequest {
+        floor: Some(BlockNumHash::new(1, node.block_hash(1))),
+        target: target.hash.into(),
+        samples: vec![target],
+    };
+    assert_eq!(submit_backfill(&node, request.clone()).await?, Err("stale floor"));
+    assert_eq!(node.inner.provider.database_provider_ro()?.last_finalized_block_number()?, Some(2));
+    assert_eq!(node.inner.provider.best_block_number()?, 2);
+    request.floor = Some(floor);
+    assert_eq!(
+        submit_backfill(&node, request).await?,
+        Ok(ControlFlow::Continue { block_number: 4 })
+    );
+    let node = node.restart().await?;
+    assert_eq!(node.block_hash(4), target.hash);
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+    Ok(())
+}
+
+/// An in-memory Safe on a discarded fork must not survive a forward-only backfill.
+#[tokio::test]
+async fn backfill_reconciles_safe_without_disk_unwind() -> eyre::Result<()> {
+    let (mut nodes, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_num_nodes(2)
+        .with_connect_nodes(false)
+        .with_restartable_nodes()
+        .build()
+        .await?;
+    let mut node = nodes.pop().unwrap();
+    let mut peer = nodes.pop().unwrap();
+    node.import_payload(peer.advance_block().await?).await?;
+    node = node.restart().await?;
+    node.set_finality(Finality::Keep);
+    let floor = BlockNumHash::new(1, node.block_hash(1));
+    node.inject_and_advance(wallet.account(0).transfer(Address::random(), U256::from(123)).await)
+        .await?;
+    node.advance_block().await?;
+    let mut state = node.current_forkchoice_state()?;
+    state.safe_block_hash = node.block_hash(2);
+    assert!(node
+        .inner
+        .add_ons_handle
+        .beacon_engine_handle
+        .fork_choice_updated(state, None)
+        .await?
+        .is_valid());
+    assert_eq!(node.inner.provider.safe_block_num_hash()?.unwrap().hash, state.safe_block_hash);
+    assert_eq!(node.inner.provider.database_provider_ro()?.last_block_number()?, 1);
+    peer.advance_blocks(5).await?;
+    let seventh = peer.advance_block().await?;
+    peer = peer.restart().await?;
+    assert_ne!(peer.block_hash(2), state.safe_block_hash);
+    node.connect(&mut peer).await;
+    let target = BlockNumHash::new(6, peer.block_hash(6));
+    let request =
+        BackfillRequest { floor: Some(floor), target: target.hash.into(), samples: vec![target] };
+    assert_eq!(
+        submit_backfill(&node, request).await?,
+        Ok(ControlFlow::Continue { block_number: 6 })
+    );
+    assert_eq!(node.block_hash(6), target.hash);
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+    // A subsequent block save must not write the old queued Safe number onto the new fork.
+    node.import_payload(seventh).await?;
+    let node = node.restart().await?;
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+    Ok(())
+}
+
+/// An FCU can advance only finality after all block and trie writes have drained.
+#[tokio::test]
+async fn backfill_flushes_finalized_before_rejecting_a_stale_request() -> eyre::Result<()> {
+    let (mut node, _) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_restartable_nodes()
+        .build_single()
+        .await?;
+    node.advance_block().await?;
+    node.set_finality(Finality::Keep);
+    node.advance_blocks(2).await?;
+    let node = node.restart().await?;
+    let persisted = BlockNumHash::new(1, node.block_hash(1));
+    let accepted = BlockNumHash::new(2, node.block_hash(2));
+    assert!(node.update_forkchoice(accepted.hash, node.block_hash(3)).await?.is_valid());
+    let target = BlockNumHash::new(10, alloy_primitives::B256::repeat_byte(42));
+    let request = BackfillRequest {
+        floor: Some(persisted),
+        target: target.hash.into(),
+        samples: vec![target],
+    };
+    assert_eq!(node.inner.provider.database_provider_ro()?.last_finalized_block_number()?, Some(1));
+    for _ in 0..2 {
+        assert_eq!(submit_backfill(&node, request.clone()).await?, Err("stale floor"));
+        assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(accepted));
+        assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(accepted));
+        assert_eq!(
+            node.inner.provider.database_provider_ro()?.last_finalized_block_number()?,
+            Some(2)
+        );
+    }
+    let node = node.restart().await?;
+    assert_eq!(node.inner.provider.best_block_number()?, 3);
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(accepted));
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(accepted));
+    Ok(())
+}
+
+/// If discovery loses its only peer after submission, the same request can finish on reconnect.
+#[tokio::test]
+async fn backfill_recovers_when_a_peer_becomes_available() -> eyre::Result<()> {
+    let (mut nodes, _) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
+        .with_num_nodes(2)
+        .with_connect_nodes(false)
+        .with_restartable_nodes()
+        .build()
+        .await?;
+    let mut node = nodes.pop().unwrap();
+    let mut peer = nodes.pop().unwrap();
+    node.import_payload(peer.advance_block().await?).await?;
+    node = node.restart().await?;
+    let floor = BlockNumHash::new(1, node.block_hash(1));
+    peer.advance_blocks(6).await?;
+    peer = peer.restart().await?;
+    let target = BlockNumHash::new(6, peer.block_hash(6));
+    let request =
+        BackfillRequest { floor: Some(floor), target: target.hash.into(), samples: vec![target] };
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    node.inner
+        .engine_api_tx
+        .as_ref()
+        .unwrap()
+        .send(EngineApiRequest::Backfill { request: request.clone(), tx })
+        .map_err(|_| eyre::eyre!("engine stopped"))?;
+    assert_eq!(submit_backfill(&node, request).await?, Err("engine busy"));
+    assert_eq!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+    assert_eq!(node.inner.network.num_connected_peers(), 0);
+    tokio::time::timeout(WAIT_TIMEOUT, node.connect(&mut peer)).await?;
+    assert_eq!(
+        tokio::time::timeout(WAIT_TIMEOUT, rx).await??,
+        Ok(ControlFlow::Continue { block_number: target.number })
+    );
+    assert_eq!(node.block_hash(target.number), target.hash);
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
     Ok(())
 }
