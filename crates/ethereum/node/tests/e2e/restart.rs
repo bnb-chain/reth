@@ -260,7 +260,7 @@ async fn restart_applies_node_factory_and_builder_modifiers() -> eyre::Result<()
     tokio::time::timeout(WAIT_TIMEOUT, async {
         while let Some(chain) = committed_rx.recv().await {
             if chain.tip().hash() == hash {
-                return Ok(());
+                return Ok(())
             }
         }
         Err(eyre::eyre!("ExEx stopped before receiving block {hash}"))

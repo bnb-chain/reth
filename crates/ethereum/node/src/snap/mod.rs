@@ -82,12 +82,12 @@ where
     // Spawns a run if a target is queued and the pipeline is free.
     fn try_spawn(&mut self) -> Option<BackfillEvent> {
         if !matches!(self.state, SnapBackfillState::Idle(_)) {
-            return None;
+            return None
         }
         if std::mem::take(&mut self.refuse_guarded) {
-            return Some(BackfillEvent::Finished(Ok(reth_stages::ControlFlow::NoProgress {
-                block_number: None,
-            })));
+            return Some(BackfillEvent::Finished(Err(PipelineError::GuardRejected(
+                "unsupported backfill",
+            ))))
         }
         let target = self.pending_target.take()?;
         // Once snap state is verified, or the node was not synced by snap, the staged pipeline
@@ -252,7 +252,7 @@ mod tests {
         ControlFlow, ExecOutput, PipelineEvent, Stage, StageCheckpoint, StageError, StageId,
         StageSetBuilder,
     };
-    use reth_stages_api::test_utils::TestStage;
+    use reth_stages_api::{test_utils::TestStage, BackfillRequest, BlockNumHash};
     use reth_static_file::StaticFileProducer;
     use std::task::Waker;
 
@@ -343,6 +343,24 @@ mod tests {
 
     pub(super) fn next_target() -> B256 {
         Header { number: 101, ..Default::default() }.hash_slow()
+    }
+
+    #[tokio::test]
+    async fn snap_declines_authenticated_headers_without_starting_a_run() {
+        let (mut backfill, _) = backfill(TestStage::new(StageId::Headers));
+        backfill.on_action(BackfillAction::Start(BackfillRequest {
+            target: PipelineTarget::Sync(target()),
+            floor: Some(BlockNumHash::new(99, B256::repeat_byte(1))),
+            samples: vec![BlockNumHash::new(100, target())],
+        }));
+        assert!(matches!(
+            poll_once(&mut backfill),
+            Poll::Ready(BackfillEvent::Finished(Err(PipelineError::GuardRejected(
+                "unsupported backfill"
+            ))))
+        ));
+        assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
+        assert!(poll_once(&mut backfill).is_pending());
     }
 
     #[tokio::test]
