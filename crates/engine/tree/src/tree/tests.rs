@@ -4730,7 +4730,7 @@ fn backfill_reauthorizes_only_committed_detached_head_unwinds() {
             reth_stages_api::StageCheckpoint::new(2),
         );
         let (tx, mut rx) = oneshot::channel();
-        harness.tree.range_owner = Some(tx);
+        harness.tree.range_owner = Some(RangeOwner { tx, finalized: None });
         let ctrl = ControlFlow::Unwind { target: 2, bad_block: None };
         let event = FromOrchestrator::BackfillSyncFinished(ctrl.clone(), origin);
         let _ = harness.tree.on_engine_message(FromEngine::Event(event)).unwrap();
@@ -4756,4 +4756,53 @@ fn backfill_preserves_a_canonical_safe_between_finality_and_head() {
         .unwrap();
     assert_eq!(state.get_finalized_num_hash(), Some(finalized.num_hash()));
     assert_eq!(state.get_safe_num_hash(), Some(safe.num_hash()));
+}
+
+#[test]
+fn certified_backfill_waits_for_durable_finality_before_replying() {
+    for fail in [false, true] {
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(0..4).collect();
+        let mut h = TestHarness::new(MAINNET.clone()).with_blocks(blocks);
+        h.provider.enable_database_provider();
+        h.provider.add_stage_checkpoint(
+            reth_stages_api::StageId::Finish,
+            reth_stages_api::StageCheckpoint::new(3),
+        );
+        let floor = h.blocks[1].recovered_block().clone_sealed_header();
+        let target = h.blocks[3].recovered_block().num_hash();
+        let state = h.tree.canonical_in_memory_state.clone();
+        state.set_finalized(floor.clone());
+        let (tx, mut rx) = oneshot::channel();
+        h.tree.range_owner = Some(RangeOwner { tx, finalized: Some(target) });
+        let ctrl = ControlFlow::Continue { block_number: 3 };
+        let event = FromOrchestrator::BackfillSyncFinished(ctrl.clone(), None);
+        let worker = std::thread::spawn(move || h.tree.on_engine_message(FromEngine::Event(event)));
+        for key in [ChainStateKey::LastSafeBlock, ChainStateKey::LastFinalizedBlock] {
+            let action = h.action_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let PersistenceAction::ReconcileChainState(actual, point, reply) = action else {
+                panic!("missing marker reconciliation")
+            };
+            assert_eq!(actual, key);
+            assert_eq!(point, target);
+            assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            assert_eq!(state.get_finalized_num_hash(), Some(floor.num_hash()));
+            if fail && key == ChainStateKey::LastFinalizedBlock {
+                reply
+                    .send(Err(ProviderError::other(std::io::Error::other("write failed"))))
+                    .unwrap();
+            } else {
+                reply.send(Ok(())).unwrap();
+            }
+        }
+        assert!(worker.join().unwrap().unwrap().is_continue());
+        assert_eq!(state.get_safe_num_hash(), Some(target));
+        assert_eq!(
+            state.get_finalized_num_hash(),
+            Some(if fail { floor.num_hash() } else { target })
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            if fail { Err("finalized persistence failed") } else { Ok(ctrl) }
+        );
+    }
 }

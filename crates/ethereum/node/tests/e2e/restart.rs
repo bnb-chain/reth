@@ -293,12 +293,20 @@ async fn submit_backfill(
     node: &NodeHelperType<EthereumNode>,
     request: BackfillRequest,
 ) -> eyre::Result<BackfillResponse> {
+    submit_with_finality(node, request, None).await
+}
+
+async fn submit_with_finality(
+    node: &NodeHelperType<EthereumNode>,
+    request: BackfillRequest,
+    finalized: Option<BlockNumHash>,
+) -> eyre::Result<BackfillResponse> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     node.inner
         .engine_api_tx
         .as_ref()
         .unwrap()
-        .send(EngineApiRequest::Backfill { request, tx })
+        .send(EngineApiRequest::Backfill { request, finalized, tx })
         .map_err(|_| eyre::eyre!("engine stopped"))?;
     Ok(tokio::time::timeout(WAIT_TIMEOUT, rx).await??)
 }
@@ -389,28 +397,38 @@ async fn check_restarts_between_unwinds(advance_finalized: bool) -> eyre::Result
             let db = node.inner.provider.database_provider_ro()?;
             assert_eq!(db.get_stage_checkpoint(StageId::Headers)?.unwrap().block_number, before);
         }
-        let flow = submit_backfill(&node, request.clone()).await?;
+        if before == shared && advance_finalized {
+            assert_eq!(
+                submit_with_finality(&node, request.clone(), Some(floor)).await?,
+                Err("invalid target")
+            );
+        }
+        let flow =
+            submit_with_finality(&node, request.clone(), advance_finalized.then_some(target))
+                .await?;
         let expected = if after == 10 {
             ControlFlow::Continue { block_number: after }
         } else {
             ControlFlow::Unwind { target: after, bad_block: None }
         };
         assert_eq!(flow, Ok(expected));
+        let expected_floor = if advance_finalized && after == 10 { target } else { floor };
         let db = node.inner.provider.database_provider_ro()?;
-        assert_eq!(db.last_finalized_block_number()?, Some(shared));
+        assert_eq!(db.last_finalized_block_number()?, Some(expected_floor.number));
         for id in [StageId::Headers, StageId::Execution, StageId::Finish] {
             assert_eq!(db.get_stage_checkpoint(id)?.unwrap().block_number, after);
         }
         assert_eq!(node.inner.provider.best_block_number()?, after);
         assert_eq!(node.block_hash(shared), floor.hash);
-        assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
-        assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+        assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(expected_floor));
+        assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(expected_floor));
     }
+    let expected_floor = if advance_finalized { target } else { floor };
     let node = node.restart().await?;
     assert_eq!(node.inner.provider.best_block_number()?, 10);
     assert_eq!(node.block_hash(10), target.hash);
-    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(floor));
-    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(floor));
+    assert_eq!(node.inner.provider.finalized_block_num_hash()?, Some(expected_floor));
+    assert_eq!(node.inner.provider.safe_block_num_hash()?, Some(expected_floor));
     Ok(())
 }
 
@@ -608,7 +626,7 @@ async fn backfill_recovers_when_a_peer_becomes_available() -> eyre::Result<()> {
         .engine_api_tx
         .as_ref()
         .unwrap()
-        .send(EngineApiRequest::Backfill { request: request.clone(), tx })
+        .send(EngineApiRequest::Backfill { request: request.clone(), finalized: None, tx })
         .map_err(|_| eyre::eyre!("engine stopped"))?;
     assert_eq!(submit_backfill(&node, request).await?, Err("engine busy"));
     assert_eq!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
