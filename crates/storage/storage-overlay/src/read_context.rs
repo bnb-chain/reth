@@ -15,7 +15,7 @@ use reth_storage_api::{
     BlockNumReader, DatabaseProviderFactory, PruneCheckpointReader, StageCheckpointReader,
 };
 use reth_trie::updates::TrieUpdatesSorted;
-use std::{fmt, ops::Deref, sync::Arc};
+use std::{borrow::Borrow, fmt, ops::Deref, sync::Arc};
 
 /// Maximum block references captured for one reader, including both branches.
 ///
@@ -151,6 +151,28 @@ impl<N: NodePrimitives> OverlayManager<N> {
         capture()
     }
 
+    /// Opens a reader whose target is resolved from the same snapshot as its overlay.
+    ///
+    /// The callback runs under this manager's source gates, after any pruning has finished.
+    /// It must open a fresh reader, use the supplied manager for the builder and must not
+    /// recursively acquire the gates. Cache lookups and execution run after gate release.
+    pub fn open_read_view_with<P, B: Borrow<OverlayBuilder<N>>>(
+        &self,
+        open: impl FnOnce(&Self) -> ProviderResult<(P, B)>,
+    ) -> ProviderResult<OverlayReadView<P, N>>
+    where
+        P: StageCheckpointReader + BlockNumReader + PruneCheckpointReader,
+    {
+        let mut view = self.capture_with_wait(true, || {
+            let (provider, builder) = open(self)?;
+            let (partial, finish) = database_state_frontiers(&provider)?;
+            let builder = builder.borrow().capture_at_frontiers(&provider, partial, finish)?;
+            Ok(OverlayReadView { provider, builder })
+        })?;
+        view.builder.pin_ready_reverts(&view.provider)?;
+        Ok(view)
+    }
+
     fn capture_block(&self, hash: B256) -> Option<ExecutedBlock<N>> {
         self.read_context
             .as_ref()
@@ -183,14 +205,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         F: DatabaseProviderFactory,
         F::Provider: StageCheckpointReader + BlockNumReader + PruneCheckpointReader,
     {
-        let mut view = self.overlay_manager.capture_with_wait(true, || {
-            let provider = factory.database_provider_ro()?;
-            let (partial, finish) = database_state_frontiers(&provider)?;
-            let builder = self.capture_at_frontiers(&provider, partial, finish)?;
-            Ok(OverlayReadView { provider, builder })
-        })?;
-        view.builder.pin_ready_reverts(&view.provider)?;
-        Ok(view)
+        self.overlay_manager.open_read_view_with(|_| Ok((factory.database_provider_ro()?, self)))
     }
 
     /// Binds an already-open reader without changing its database snapshot.
