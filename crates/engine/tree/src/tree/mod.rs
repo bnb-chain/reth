@@ -268,6 +268,12 @@ pub enum TreeAction {
     },
 }
 
+/// The caller owns the range through reconciliation, including any deferred dispatch.
+struct RangeOwner {
+    tx: oneshot::Sender<crate::engine::BackfillResponse>,
+    finalized: Option<BlockNumHash>,
+}
+
 /// The engine API tree handler implementation.
 ///
 /// This type is responsible for processing engine API requests, maintaining the canonical state and
@@ -303,7 +309,7 @@ where
     /// Flag indicating the state of the node's backfill synchronization process.
     backfill_sync_state: BackfillSyncState,
     /// The sender is the lease identity and lives until reconciliation completes.
-    range_owner: Option<oneshot::Sender<crate::engine::BackfillResponse>>,
+    range_owner: Option<RangeOwner>,
     /// Keeps track of the state of the canonical chain that isn't persisted yet.
     /// This is intended to be accessed from external sources, such as rpc.
     canonical_in_memory_state: CanonicalInMemoryState<N>,
@@ -1652,13 +1658,13 @@ where
                             }
                             _ => Ok(ctrl),
                         };
-                        let _ = owner.send(answer);
+                        let _ = owner.tx.send(answer);
                     }
                 }
                 FromOrchestrator::Declined(reason) => {
                     self.backfill_sync_state = BackfillSyncState::Idle;
                     if let Some(owner) = self.range_owner.take() {
-                        let _ = owner.send(Err(reason));
+                        let _ = owner.tx.send(Err(reason));
                     } else {
                         warn!(target: "engine::tree", reason, "Backfill declined");
                     }
@@ -1697,11 +1703,11 @@ where
                             debug!(target: "engine::tree", "Local block result receiver dropped; queued mutation was not cancelled");
                         }
                     }
-                    EngineApiRequest::Backfill { request, tx } => {
+                    EngineApiRequest::Backfill { request, finalized, tx } => {
                         if !self.backfill_sync_state.is_idle() || self.range_owner.is_some() {
                             let _ = tx.send(Err("engine busy"));
                         } else if !tx.is_closed() {
-                            self.range_owner = Some(tx);
+                            self.range_owner = Some(RangeOwner { tx, finalized });
                             self.on_backfill_action(BackfillAction::Start(request))?;
                         }
                     }
@@ -2084,6 +2090,13 @@ where
         {
             return Err(ProviderError::FinalizedBlockNotFound.into())
         }
+        // Only a successful forward pass may promote the exact certified target.
+        // The old floor remains authoritative for the entire pipeline, including unwinds.
+        let candidate = self.range_owner.as_ref().and_then(|owner| owner.finalized);
+        let promote = matches!(ctrl, ControlFlow::Continue { .. }) && candidate.is_some();
+        if promote && candidate != Some(backfill_num_hash) {
+            return Err(ProviderError::FinalizedBlockNotFound.into())
+        }
         let safe = self.canonical_in_memory_state.get_safe_num_hash();
         let repair = match safe {
             Some(point) => {
@@ -2093,7 +2106,9 @@ where
             }
             None => finalized.is_some(),
         };
-        let fallback = if repair {
+        let fallback = if promote {
+            Some(new_head.clone())
+        } else if repair {
             match finalized {
                 Some(header) => Some(header),
                 None => Some(db.sealed_header(0)?.ok_or(ProviderError::SafeBlockNotFound)?),
@@ -2102,10 +2117,9 @@ where
             None
         };
         drop(db);
-        if let Some(header) = fallback {
+        if let Some(header) = &fallback {
             self.persistence
                 .reconcile_chain_state(ChainStateKey::LastSafeBlock, header.num_hash())?;
-            self.canonical_in_memory_state.set_safe(header);
         }
 
         if ctrl.is_unwind() {
@@ -2134,6 +2148,25 @@ where
         self.state.tree_state.set_canonical_head(backfill_num_hash);
         self.persistence_state.finish(backfill_num_hash, backfill_num_hash);
         self.canonical_in_memory_state.set_canonical_head(new_head);
+        if let Some(header) = fallback {
+            // Write Safe first so a restart between the two commits never sees Safe
+            // below Finalized. The completed head remains valid if finality cannot advance.
+            self.canonical_in_memory_state.set_safe(header.clone());
+            if promote {
+                if let Err(error) = self
+                    .persistence
+                    .reconcile_chain_state(ChainStateKey::LastFinalizedBlock, backfill_num_hash)
+                {
+                    error!(target: "engine::tree", %error, ?backfill_num_hash, "Failed to persist backfill finality");
+                    if let Some(owner) = self.range_owner.take() {
+                        let _ = owner.tx.send(Err("finalized persistence failed"));
+                    }
+                    return Ok(())
+                }
+                self.canonical_in_memory_state.set_finalized(header);
+                self.metrics.tree.finalized_block_height.set(backfill_height as f64);
+            }
+        }
 
         // A certified range does not complete a previously received FCU.
         if self.range_owner.is_some() {
@@ -2451,12 +2484,14 @@ where
             self.persistence.reconcile_chain_state(ChainStateKey::LastFinalizedBlock, point)?;
         }
         if let Some(owner) = &self.range_owner {
-            let rejection = if owner.is_closed() {
+            let rejection = if owner.tx.is_closed() {
                 Some("request cancelled")
             } else if floor.is_none() || floor != request.floor {
                 Some("stale floor")
             } else if request.verified_target().is_none_or(|t| {
-                t.hash.is_zero() || t.number <= self.state.tree_state.current_canonical_head.number
+                t.hash.is_zero() ||
+                    t.number <= self.state.tree_state.current_canonical_head.number ||
+                    owner.finalized.is_some_and(|point| point != t)
             }) {
                 Some("invalid target")
             } else if request
@@ -2471,7 +2506,7 @@ where
             if let Some(reason) = rejection {
                 self.backfill_sync_state = BackfillSyncState::Idle;
                 if let Some(owner) = self.range_owner.take() {
-                    let _ = owner.send(Err(reason));
+                    let _ = owner.tx.send(Err(reason));
                 }
                 return Ok(());
             }

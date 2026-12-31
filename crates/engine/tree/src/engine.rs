@@ -281,6 +281,9 @@ pub enum EngineApiRequest<T: PayloadTypes, N: NodePrimitives> {
     Backfill {
         /// Proof checkpoints and the local durable floor.
         request: BackfillRequest,
+        /// Consensus-certified target to finalize after successful execution. With
+        /// `None`, completion leaves finality to forkchoice.
+        finalized: Option<BlockNumHash>,
         /// One response per request, even on admission failure.
         tx: oneshot::Sender<BackfillResponse>,
     },

@@ -10,17 +10,17 @@ use reth_primitives_traits::SealedHeader;
 use reth_provider::{
     providers::{RocksDBBuilder, StaticFileProviderBuilder},
     test_utils::{insert_headers, MockNodeTypesWithDB},
-    BlockHashReader, ChainStateBlockReader, ChainStateBlockWriter, MetadataProvider,
-    ProviderFactory, StageCheckpointReader, StageCheckpointWriter,
+    BlockHashReader, ChainStateBlockReader, ChainStateBlockWriter, HeaderProvider,
+    MetadataProvider, ProviderFactory, StageCheckpointReader, StageCheckpointWriter,
 };
-use reth_prune::PruneModes;
+use reth_prune::{PruneMode, PruneModes};
 use reth_stages::{
-    stages::{FinishStage, HeaderStage},
+    stages::{FinishStage, HeaderStage, PruneStage},
     BackfillRequest, BlockNumHash, ControlFlow, ExecOutput, Pipeline, PipelineError,
     PipelineTarget, StageCheckpoint, StageError, StageId, UnwindOutput,
 };
 use reth_stages_api::test_utils::TestStage;
-use reth_static_file::StaticFileProducer;
+use reth_static_file::{StaticFileProducer, StaticFileSegment};
 use reth_testing_utils::generators::{random_header_range, rng};
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
@@ -34,7 +34,10 @@ fn open(path: &Path) -> ProviderFactory<Node> {
     ProviderFactory::new(
         Arc::new(reth_db::init_db(path.join("db"), DatabaseArguments::default()).unwrap()),
         MAINNET.clone(),
-        StaticFileProviderBuilder::read_write(files).build().unwrap(),
+        StaticFileProviderBuilder::read_write(files)
+            .with_blocks_per_file_for_segment(StaticFileSegment::Headers, 10_000)
+            .build()
+            .unwrap(),
         RocksDBBuilder::new(path.join("rocksdb")).with_default_tables().build().unwrap(),
         reth_tasks::Runtime::test(),
     )
@@ -352,4 +355,92 @@ async fn reached_max_block_checks_the_tip_and_finishes_lagging_stages() {
         );
         check(path, floor, 104, 104, false);
     }
+}
+
+/// Reproduce a long minimal backfill. Interrupt after real header pruning commits but
+/// before Finish can remove the journal, then reopen all stores for ordinary recovery.
+#[tokio::test]
+async fn minimal_backfill_reopens_after_header_pruning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let headers = random_header_range(&mut rng(), 0..51_001, B256::ZERO);
+    // At 51,000 the tip distance permits deleting the entire 30,000..40,000 file.
+    // A cold unwind to 40,950 still needs the chain back to a checkpoint at 39,936.
+    let floor = BlockNumHash::new(40_950, headers[40_950].hash());
+    let target = BlockNumHash::new(51_000, headers[51_000].hash());
+    {
+        let db = open(path);
+        insert_headers(&db, &headers[..=40_954]);
+        let tx = db.provider_rw().unwrap();
+        for id in [StageId::Headers, StageId::Bodies, StageId::Finish] {
+            tx.save_stage_checkpoint(id, StageCheckpoint::new(40_954)).unwrap();
+        }
+        tx.save_finalized_block_number(floor.number).unwrap();
+        tx.save_safe_block_number(floor.number).unwrap();
+        tx.commit().unwrap();
+        let client = TestHeadersClient::default();
+        client.extend(headers[40_955..].iter().rev().map(|h| h.clone_header())).await;
+        let downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client, Arc::new(TestConsensus::default()));
+        let (tip, rx) = watch::channel(B256::ZERO);
+        let modes =
+            PruneModes { header_history: Some(PruneMode::Distance(10_320)), ..Default::default() };
+        let run = Pipeline::builder()
+            .with_tip_sender(tip)
+            .add_stage(HeaderStage::new(db.clone(), downloader, rx, Default::default()))
+            .add_stage(bodies_at(target.number))
+            .add_stage(PruneStage::new(modes.clone(), 1_000_000))
+            .add_stage(TestStage::new(StageId::Finish).add_exec(Err(StageError::ChannelClosed)))
+            .build(db.clone(), StaticFileProducer::new(db, modes));
+        let request = BackfillRequest {
+            floor: Some(floor),
+            target: target.hash.into(),
+            samples: vec![target],
+        };
+        assert!(matches!(
+            run.run_backfill(Some(request)).await.1,
+            Err(PipelineError::Stage(StageError::ChannelClosed))
+        ));
+    }
+    {
+        let db = open(path);
+        let tx = db.provider().unwrap();
+        assert_eq!(
+            tx.get_stage_checkpoint(StageId::Prune).unwrap().unwrap().block_number,
+            target.number
+        );
+        assert_eq!(tx.get_stage_checkpoint(StageId::Finish).unwrap().unwrap().block_number, 40_954);
+        assert_eq!(tx.block_hash(floor.number).unwrap(), Some(floor.hash));
+        assert!(tx.sealed_header(29_999).unwrap().is_none());
+        assert_eq!(tx.sealed_header(30_000).unwrap().as_ref(), Some(&headers[30_000]));
+        assert_eq!(tx.sealed_header(39_936).unwrap().as_ref(), Some(&headers[39_936]));
+        assert!(tx.get_metadata("stages.guarded_run.v1").unwrap().is_some());
+    }
+    let run = pipeline(path, &[], false, bodies_at(target.number)).await;
+    assert_eq!(
+        sync(run, &headers[51_000]).await.unwrap(),
+        ControlFlow::Continue { block_number: target.number }
+    );
+    {
+        let db = open(path);
+        let tx = db.provider().unwrap();
+        assert_eq!(tx.last_finalized_block_number().unwrap(), Some(floor.number));
+        assert_eq!(tx.block_hash(target.number).unwrap(), Some(target.hash));
+        assert!(tx.get_metadata("stages.guarded_run.v1").unwrap().is_none());
+    }
+
+    let mut run = pipeline(path, &[], false, bodies_at(floor.number)).await;
+    run.unwind(floor.number, None).unwrap();
+    drop(run);
+
+    let db = open(path);
+    let tx = db.provider().unwrap();
+    assert_eq!(
+        tx.get_stage_checkpoint(StageId::Finish).unwrap().unwrap().block_number,
+        floor.number
+    );
+    assert_eq!(tx.last_safe_block_number().unwrap(), Some(floor.number));
+    assert_eq!(tx.last_finalized_block_number().unwrap(), Some(floor.number));
+    assert_eq!(tx.block_hash(floor.number).unwrap(), Some(floor.hash));
+    assert_eq!(tx.sealed_headers_range(39_936..=floor.number).unwrap(), headers[39_936..=40_950]);
 }
