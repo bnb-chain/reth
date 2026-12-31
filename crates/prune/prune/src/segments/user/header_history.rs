@@ -43,10 +43,12 @@ where
     fn prune(&self, provider: &Provider, input: PruneInput) -> Result<SegmentOutput, PrunerError> {
         let started_at = Instant::now();
         let static_files = provider.static_file_provider();
-        // Prune runs before Finish. Recovery still needs the durable finalized header and
-        // recent ancestors (including a consensus epoch boundary in a preceding file).
         let mut prune_before = input.to_block.saturating_add(1);
         if let Some(finalized) = provider.last_finalized_block_number()?.filter(|n| *n > 0) {
+            // Prune commits before Finish and the engine's finality update. After an unwind
+            // and restart, rebuilding consensus state at the old finalized block may need
+            // ancestors down to a snapshot or epoch header in a preceding file. Reuse the
+            // header unwind distance (10,064 blocks) here to avoid chain-specific intervals.
             let retain_from = finalized.saturating_sub(PruneSegment::HeaderHistory.min_blocks());
             prune_before = prune_before.min(retain_from);
         }
@@ -190,15 +192,25 @@ mod tests {
         };
         let db = factory.database_provider_rw().unwrap();
         // First protect the finalized file itself, then the preceding file across a boundary.
-        for height in [900, DEFAULT_BLOCKS_PER_STATIC_FILE + 3] {
+        let boundary = DEFAULT_BLOCKS_PER_STATIC_FILE + PruneSegment::HeaderHistory.min_blocks();
+        for height in [900, DEFAULT_BLOCKS_PER_STATIC_FILE + 3, boundary - 1] {
             db.save_finalized_block_number(height).unwrap();
             let output = segment.prune(&db, input.clone()).unwrap();
             assert_eq!(output.pruned, 0);
             assert!(output.checkpoint.is_none());
         }
+        // Only now does the entire first file lie outside the recovery window.
+        db.save_finalized_block_number(boundary).unwrap();
+        let output = segment.prune(&db, input.clone()).unwrap();
+        assert_eq!(output.pruned, DEFAULT_BLOCKS_PER_STATIC_FILE as usize);
+        assert_eq!(
+            output.checkpoint.unwrap().block_number,
+            Some(DEFAULT_BLOCKS_PER_STATIC_FILE - 1)
+        );
+
         db.save_finalized_block_number(1_100_000).unwrap();
         let output = segment.prune(&db, input).unwrap();
-        assert_eq!(output.pruned, 1_000_000);
+        assert_eq!(output.pruned, DEFAULT_BLOCKS_PER_STATIC_FILE as usize);
         assert_eq!(output.checkpoint.unwrap().block_number, Some(999_999));
     }
 }
