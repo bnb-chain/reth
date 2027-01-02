@@ -1404,7 +1404,7 @@ where
             return match self.handle.state_root() {
                 Ok(outcome) => self.verified_sparse_outcome(block, &output, outcome),
                 Err(err) => {
-                    debug!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
+                    warn!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
                     self.compute_serial(&output)
                 }
             }
@@ -1415,7 +1415,7 @@ where
         let fallback_rx = match task_rx.recv_timeout(timeout) {
             Ok(Ok(outcome)) => return self.verified_sparse_outcome(block, &output, outcome),
             Ok(Err(err)) => {
-                debug!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
+                warn!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
                 self.serial_fallback(output.clone())?
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -1424,7 +1424,7 @@ where
                 self.serial_fallback(output.clone())?
             }
             Err(RecvTimeoutError::Disconnected) => {
-                debug!(target: "engine::tree::state_root_strategy", "State root task dropped, falling back to serial root");
+                warn!(target: "engine::tree::state_root_strategy", "State root task dropped, falling back to serial root");
                 self.serial_fallback(output.clone())?
             }
         };
