@@ -77,7 +77,7 @@ impl SessionTracker {
                 blocking_origin = ?state.running.as_ref().map(|r| r.context.origin),
                 blocking_block_number = ?state.running.as_ref().map(|r| r.context.block_number),
                 blocking_age_ms = ?state.running.as_ref().map(|r| r.since.elapsed().as_millis()),
-                "Sampled named session queued");
+                "Sampled named session submitted to busy worker");
         }
         SessionObservation {
             tracker: self.clone(),
@@ -140,7 +140,10 @@ impl Drop for SessionObservation {
         self.metrics.run_seconds.record(elapsed.as_secs_f64());
         let mut state = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
         state.previous = Some(self.context);
-        state.running = None;
+        // A session which overlapped this one may have become the running owner.
+        if state.running.as_ref().is_some_and(|running| running.context == self.context) {
+            state.running = None;
+        }
         if self.sampled.load(Ordering::Relaxed) {
             tracing::warn!(target: "reth::tasks::session", runtime = self.tracker.runtime, worker = self.tracker.worker,
                 root_task_id = self.context.id, origin = self.context.origin, block_number = self.context.block_number,
@@ -184,6 +187,14 @@ mod tests {
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"test"));
         assert!(tracker.state.lock().unwrap().running.is_none());
         assert_eq!(tracker.state.lock().unwrap().previous, Some(b));
+        let mut first = tracker.submitted(a, 0);
+        first.start();
+        let mut overlapping = tracker.submitted(b, 1);
+        overlapping.start();
+        drop(first);
+        assert_eq!(tracker.state.lock().unwrap().running.as_ref().unwrap().context, b);
+        drop(overlapping);
+        assert!(tracker.state.lock().unwrap().running.is_none());
         drop(tracker.submitted(a, 0));
         assert_eq!(tracker.state.lock().unwrap().previous, Some(b));
         let isolated = SessionTracker::new("account-workers", Some("import"));

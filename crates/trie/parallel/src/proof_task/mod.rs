@@ -498,6 +498,9 @@ impl ProofWorkerKind {
 
 /// Runs `run` as `worker_count` workers of the given kind on a blocking task.
 ///
+/// Sessions may overlap: a cancelled session whose worker is still inside a proof call keeps only
+/// that worker's pool thread, and the next session starts on the remaining ones.
+///
 /// A worker that fails to open its provider, at start or after a panicking job, sends a
 /// [`ProofWorkerError`] to the result channel and stops.
 fn spawn_workers<Factory, J>(
@@ -569,9 +572,9 @@ fn spawn_workers<Factory, J>(
         worker.record_cancelled_session(kind, "running");
     };
     if let Some(context) = session_context {
-        runtime.spawn_blocking_named_traced(kind.task_name(), context, task);
+        runtime.spawn_blocking_named_or_tokio_traced(kind.task_name(), context, task);
     } else {
-        runtime.spawn_blocking_named(kind.task_name(), task);
+        runtime.spawn_blocking_named_or_tokio(kind.task_name(), task);
     }
 }
 
@@ -1140,11 +1143,11 @@ mod tests {
         Ok(DecodedMultiProofV2::default()).into()
     }
 
-    fn cancellation_test_worker(
+    fn cancellation_test_worker<J>(
         cancel_rx: CrossbeamReceiver<()>,
         cancelled_at: Arc<OnceLock<Instant>>,
-        work_rx: CrossbeamReceiver<usize>,
-    ) -> ProofWorker<NumberedProviders, usize> {
+        work_rx: CrossbeamReceiver<J>,
+    ) -> ProofWorker<NumberedProviders, J> {
         let (result_tx, _) = unbounded();
         ProofWorker {
             task_ctx: ProofTaskCtx::new(NumberedProviders::default()),
@@ -1160,31 +1163,83 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_queued_session_skips_worker_start() {
+    fn cancelled_session_skips_worker_start() {
         let runtime = reth_tasks::Runtime::test();
-        let (started_tx, started_rx) = unbounded();
-        let (release_tx, release_rx) = unbounded();
-        runtime.spawn_blocking_named("storage-workers", move || {
-            started_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        });
-        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let (_cancel_tx, cancel_rx) = unbounded();
         let cancelled_at = Arc::new(OnceLock::new());
+        cancelled_at.set(Instant::now()).unwrap();
         let (work_tx, work_rx) = unbounded();
         work_tx.send(1).unwrap();
-        let worker = cancellation_test_worker(cancel_rx, cancelled_at.clone(), work_rx);
+        let worker = cancellation_test_worker(cancel_rx, cancelled_at, work_rx);
         let (result_tx, results) = unbounded();
         let worker = ProofWorker { result_tx, ..worker };
         spawn_workers(&runtime, ProofWorkerKind::Storage, 1, worker, |_, _| {
             panic!("cancelled session must not open a provider");
         });
-        cancelled_at.set(Instant::now()).unwrap();
-        release_tx.send(()).unwrap();
         assert!(matches!(
             results.recv_timeout(Duration::from_secs(10)),
             Err(RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn blocked_worker_of_cancelled_session_does_not_delay_next_session() {
+        type Job = Box<dyn FnOnce() + Send>;
+
+        let runtime = reth_tasks::Runtime::test();
+        let pool_threads = runtime.proof_storage_worker_pool().num_threads();
+        assert!(pool_threads > 1);
+        for worker_count in [1, pool_threads] {
+            let spawn_session = |job: Job| {
+                let (cancel_tx, cancel_rx) = unbounded();
+                let (work_tx, work_rx) = unbounded();
+                let (result_tx, results) = unbounded();
+                work_tx.send(job).unwrap();
+                let worker = ProofWorker {
+                    result_tx,
+                    ..cancellation_test_worker(cancel_rx, Arc::new(OnceLock::new()), work_rx)
+                };
+                spawn_workers(
+                    &runtime,
+                    ProofWorkerKind::Storage,
+                    worker_count,
+                    worker,
+                    |worker, worker_id| {
+                        worker
+                            .process_jobs(worker_id, 0, |_, job, _| {
+                                job();
+                                empty_result()
+                            })
+                            .map(drop)
+                    },
+                );
+                (cancel_tx, results)
+            };
+
+            // The blocked job stands for a proof call stuck in a slow database read.
+            let (started_tx, started_rx) = unbounded();
+            let (release_tx, release_rx) = unbounded::<()>();
+            let (cancel_tx, blocked_results) = spawn_session(Box::new(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            }));
+            started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(cancel_tx);
+
+            let (_cancel_tx, results) = spawn_session(Box::new(|| {}));
+            assert!(results
+                .recv_timeout(Duration::from_secs(10))
+                .expect("next session must run while the cancelled one is blocked")
+                .into_result()
+                .is_ok());
+
+            release_tx.send(()).unwrap();
+            assert!(blocked_results
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .into_result()
+                .is_ok());
+        }
     }
 
     #[test]
@@ -1223,7 +1278,7 @@ mod tests {
     fn cancellation_wakes_idle_worker_without_closing_job_sender() {
         let (cancel_tx, cancel_rx) = unbounded();
         let cancelled_at = Arc::new(OnceLock::new());
-        let (_work_tx, work_rx) = unbounded();
+        let (_work_tx, work_rx) = unbounded::<usize>();
         let worker = cancellation_test_worker(cancel_rx, cancelled_at.clone(), work_rx);
         let (done_tx, done_rx) = unbounded();
         let join = std::thread::spawn(move || {

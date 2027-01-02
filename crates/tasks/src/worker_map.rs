@@ -216,27 +216,16 @@ impl WorkerMap {
         worker.spawn(f)
     }
 
-    /// Same scheduler as `spawn_on`, with bounded metrics and sampled session identity logs.
-    pub(crate) fn spawn_on_traced<F, R>(
+    /// Observes a session about to be submitted for the given name, with bounded metrics and
+    /// sampled session identity logs. The session may run on another thread if the worker is busy.
+    pub(crate) fn observe_session(
         &self,
         name: &'static str,
         context: crate::NamedTaskContext,
-        f: F,
-    ) -> oneshot::Receiver<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
+    ) -> crate::session_diagnostics::SessionObservation {
         let worker =
             self.workers.entry(name).or_insert_with(|| WorkerThread::new(name, self.namespace));
-        let mut observation =
-            worker.sessions.submitted(context, worker.pending.load(Ordering::Acquire));
-        let span = tracing::Span::current();
-        worker.spawn(move || {
-            let _entered = span.enter();
-            observation.start();
-            f()
-        })
+        worker.sessions.submitted(context, worker.pending.load(Ordering::Acquire))
     }
 
     /// Attempts to spawn a closure on the dedicated worker thread for the given name.
@@ -294,7 +283,9 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let context = NamedTaskContext { id: 100, origin: "miner", block_number: 900 };
         let first = metrics::with_local_recorder(&recorder, || {
-            map.spawn_on_traced("account-workers", context, move || {
+            let mut observation = map.observe_session("account-workers", context);
+            map.spawn_on("account-workers", move || {
+                observation.start();
                 entered.send(()).unwrap();
                 wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             })
@@ -302,13 +293,12 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), received).await.unwrap().unwrap();
         let (done, completed) = tokio::sync::oneshot::channel();
         let mut second = metrics::with_local_recorder(&recorder, || {
-            map.spawn_on_traced(
-                "account-workers",
-                NamedTaskContext { id: 101, ..context },
-                move || {
-                    done.send(()).unwrap();
-                },
-            )
+            let mut observation =
+                map.observe_session("account-workers", NamedTaskContext { id: 101, ..context });
+            map.spawn_on("account-workers", move || {
+                observation.start();
+                done.send(()).unwrap();
+            })
         });
         assert!(matches!(second.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
         drop(second);
