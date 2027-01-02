@@ -816,6 +816,10 @@ where
     /// previously, and which do not share a prefix with `next_path`, can be assumed to be
     /// completed; they will not have any further keys added to them.
     ///
+    /// A branch which still contains the lower bound is incomplete and stays under construction.
+    /// This happens when `next_path` is an ancestor of a branch whose own row is missing from
+    /// the trie table.
+    ///
     /// Returns a range to calculate if a branch still has dirty keys to process, or popping it
     /// exposes dirty keys which could split its extension. A missing lower bound disables these
     /// checks when the caller has already scheduled the remaining range.
@@ -841,6 +845,10 @@ where
                     .then_some((*uncalculated_lower_bound, None)),
             }
         };
+
+        let next_path = uncalculated_lower_bound
+            .filter(|lower| lower.starts_with(next_path))
+            .unwrap_or(next_path);
 
         let mut popped_child_path_upper = None;
         while !next_path.starts_with(&self.branch_path) {
@@ -1032,11 +1040,13 @@ where
                 return Ok(Some(range))
             }
 
-            // Since we've popped all constructed branches which don't contain `cached_path`, the
-            // remaining branch path must be its prefix.
+            // Since we've popped all completed branches which don't contain `cached_path`, the
+            // remaining branch path must be its prefix, or still contain the lower bound.
             debug_assert!(
-                self.branch_path.len() < cached_path.len() || self.branch_path == cached_path,
-                "branch_path {:?} is different-or-longer-than cached_path {cached_path:?}",
+                cached_path.starts_with(&self.branch_path) ||
+                    uncalculated_lower_bound_ref.starts_with(&self.branch_path),
+                "branch_path {:?} contains neither cached_path {cached_path:?} nor lower bound \
+                 {uncalculated_lower_bound_ref:?}",
                 self.branch_path
             );
 
@@ -1160,6 +1170,15 @@ where
                 &trie_cursor_state &&
                 next_cached_path.starts_with(&child_path)
             {
+                // Leaves before the next cached branch mean that it is not below an extension, but
+                // below a branch whose own row is missing from the trie table. Calculate them
+                // first, so they are not left out of that branch.
+                let leaves_before = (child_lower_bound < *next_cached_path &&
+                    !next_cached_path
+                        .slice_unchecked(child_path.len(), next_cached_path.len())
+                        .is_zeroes())
+                .then_some((child_lower_bound, Some(*next_cached_path)));
+
                 // Push the current cached branch back on before pushing its child and then looping
                 self.cached_branch_stack.push((cached_path, cached_branch));
 
@@ -1172,6 +1191,9 @@ where
                 );
                 let cached = self.take_cached_branch(trie_cursor_state);
                 self.cached_branch_stack.push(cached);
+                if leaves_before.is_some() {
+                    return Ok(leaves_before)
+                }
                 continue;
             }
 
@@ -2556,6 +2578,56 @@ mod tests {
             panic!("live direct child should be reconstructed as a leaf")
         };
         assert_eq!(leaf.key, stored_slot_nibbles.slice(2..));
+    }
+
+    #[test]
+    fn test_missing_branch_row_is_reconstructed() {
+        // Every two-nibble prefix leads to a branch, and those with an odd second nibble contain
+        // further branches with rows of their own.
+        let storage = (0u8..4)
+            .flat_map(|first| (0u8..4).map(move |second| (first << 4) | second))
+            .flat_map(|prefix| {
+                (0u8..4).flat_map(move |third| {
+                    let depth = if prefix % 2 == 1 && third != 1 { 3 } else { 1 };
+                    (0u8..depth).flat_map(move |fourth| {
+                        (0u8..depth).map(move |fifth| {
+                            let key = [prefix, (third << 4) | fourth, fifth << 4];
+                            (B256::right_padding_from(&key), U256::from(1) << 200)
+                        })
+                    })
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
+        let complete = TrieTestHarness::new(storage.clone());
+        let rows = complete
+            .storage_trie_updates()
+            .storage_nodes
+            .iter()
+            .map(|(path, node)| (*path, node.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert!(rows.keys().any(|path| path.len() == 3));
+
+        for missing in rows.keys() {
+            let mut harness = TrieTestHarness::new(storage.clone());
+            harness.set_trie_nodes(
+                rows.iter()
+                    .filter(|(path, _)| *path != missing)
+                    .map(|(path, node)| (*path, node.clone()))
+                    .collect(),
+            );
+            for key in storage.keys() {
+                let (proof, root) = harness.proof_v2(&mut [ProofV2Target::new(*key)]);
+                let (expected, expected_root) = complete.proof_v2(&mut [ProofV2Target::new(*key)]);
+                assert_eq!(root, expected_root, "missing row {missing:?}, target {key}");
+                assert!(
+                    proof
+                        .iter()
+                        .map(|n| (&n.path, &n.node))
+                        .eq(expected.iter().map(|n| (&n.path, &n.node))),
+                    "missing row {missing:?}, target {key}"
+                );
+            }
+        }
     }
 
     #[test]

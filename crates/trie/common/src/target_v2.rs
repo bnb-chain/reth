@@ -245,11 +245,14 @@ impl Iterator for ChunkedMultiProofTargetsV2 {
                 } else {
                     // We need to split the storage slots
                     let mut storage_iter = storage_slots.into_iter();
-                    let slots_in_chunk: Vec<_> =
-                        storage_iter.by_ref().take(remaining_capacity).collect();
-                    count += slots_in_chunk.len();
 
-                    chunk.storage_targets.insert(account_addr, slots_in_chunk);
+                    // Empty storage targets would request a proof of the storage root node.
+                    if remaining_capacity > 0 {
+                        let slots_in_chunk: Vec<_> =
+                            storage_iter.by_ref().take(remaining_capacity).collect();
+                        count += slots_in_chunk.len();
+                        chunk.storage_targets.insert(account_addr, slots_in_chunk);
+                    }
 
                     // Save remaining storage slots for next chunk
                     self.current_account_storage = Some((account_addr, storage_iter));
@@ -294,6 +297,51 @@ impl Iterator for ChunkedMultiProofTargetsV2 {
             None
         } else {
             Some(chunk)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_only_keep_requested_empty_storage_targets() {
+        let accounts = (0..10).map(B256::with_last_byte).collect::<Vec<_>>();
+        let root_only = accounts[9];
+        for size in 1..50 {
+            let mut targets = MultiProofTargetsV2::default();
+            for account in &accounts {
+                targets.account_targets.push((*account).into());
+                let slots = if *account == root_only { 0 } else { 3 };
+                targets.storage_targets.insert(
+                    *account,
+                    (0..slots).map(|slot| B256::with_last_byte(slot).into()).collect(),
+                );
+            }
+
+            let mut account_targets = Vec::new();
+            let mut slots = B256Map::<Vec<_>>::default();
+            for chunk in targets.chunks(size) {
+                let len = chunk.account_targets.len() +
+                    chunk.storage_targets.values().map(Vec::len).sum::<usize>();
+                assert!(len <= size);
+                account_targets.extend(chunk.account_targets.iter().map(ProofV2Target::key));
+                for (account, targets) in chunk.storage_targets {
+                    assert_eq!(targets.is_empty(), account == root_only, "chunk size {size}");
+                    slots
+                        .entry(account)
+                        .or_default()
+                        .extend(targets.iter().map(ProofV2Target::key));
+                }
+            }
+
+            assert_eq!(account_targets, accounts);
+            assert_eq!(slots.len(), accounts.len());
+            for (account, slots) in slots {
+                let expected = if account == root_only { 0 } else { 3 };
+                assert_eq!(slots, (0..expected).map(B256::with_last_byte).collect::<Vec<_>>());
+            }
         }
     }
 }
